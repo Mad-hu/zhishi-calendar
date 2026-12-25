@@ -577,13 +577,13 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
         match state.as_str() {
             "wxc" => {
                 if let zhishi_calendar::ui::WxView::Ok(w) = &ui.wx {
-                    zhishi_calendar::ui_wx::draw_wx_card(&painter, s, 0.0, 0.0, w, false);
+                    zhishi_calendar::ui_wx::draw_wx_card(&painter, s, 0.0, 0.0, w, false, false);
                 }
             }
             "wxw" | "wxw_h" => {
                 if let zhishi_calendar::ui::WxView::Ok(w) = &ui.wx {
                     let tab = if state == "wxw" { WxTab::Daily } else { WxTab::Hourly };
-                    zhishi_calendar::ui_wx::draw_wx_window(&painter, s, &ui, 0.0, 0.0, 452.0, w, tab, false);
+                    zhishi_calendar::ui_wx::draw_wx_window(&painter, s, &ui, 0.0, 0.0, 452.0, w, tab, false, false);
                 }
             }
             _ => zhishi_calendar::ui::draw(&painter, s, &ui),

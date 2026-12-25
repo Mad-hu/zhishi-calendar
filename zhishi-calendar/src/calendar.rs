@@ -201,10 +201,15 @@ fn parse_ymd(s: &str) -> (i32, u32, u32) {
 // 节日
 // ---------------------------------------------------------------------------
 
-const SOLAR_FEST: [(u32, u32, &str); 3] = [(1, 1, "元旦"), (5, 1, "劳动节"), (10, 1, "国庆节")];
+const SOLAR_FEST: [(u32, u32, &str); 4] = [
+    (1, 1, "元旦"),
+    (5, 1, "劳动节"),
+    (10, 1, "国庆节"),
+    (12, 25, "圣诞节"),
+];
 
-const MAJOR_FEST: [&str; 9] = [
-    "元旦", "除夕", "春节", "元宵节", "清明节", "劳动节", "端午节", "中秋节", "国庆节",
+const MAJOR_FEST: [&str; 10] = [
+    "元旦", "除夕", "春节", "元宵节", "清明节", "劳动节", "端午节", "中秋节", "国庆节", "圣诞节",
 ];
 
 pub fn is_major_fest(name: &str) -> bool {
@@ -350,6 +355,7 @@ pub fn next_major_festival(from: Date) -> Option<(&'static str, i64)> {
                 "端午节" => "端午节",
                 "中秋节" => "中秋节",
                 "国庆节" => "国庆节",
+                "圣诞节" => "圣诞节",
                 _ => "",
             };
             return Some((name, i));
@@ -524,6 +530,10 @@ mod tests {
         assert!(is_rest(Date::new(2026, 2, 15)));
         assert!(is_work_adjust(Date::new(2026, 2, 14)));
         assert!(!is_rest(Date::new(2026, 2, 14)));
+        // 圣诞节（公历固定节日）
+        let i = day_info(Date::new(2026, 12, 25));
+        assert_eq!(i.fest, "圣诞节");
+        assert_eq!(sub_label(&i, false), ("圣诞节".to_string(), SubKind::Fest));
     }
 
     #[test]
@@ -542,6 +552,8 @@ mod tests {
     #[test]
     fn festival_countdown() {
         let (name, days) = next_major_festival(Date::new(2026, 12, 23)).unwrap();
-        assert_eq!((name, days), ("元旦", 9));
+        assert_eq!((name, days), ("圣诞节", 2));
+        let (name, days) = next_major_festival(Date::new(2026, 12, 26)).unwrap();
+        assert_eq!((name, days), ("元旦", 6));
     }
 }

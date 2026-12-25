@@ -24,12 +24,8 @@ pub const PANEL_W_LAND: f32 = 744.0;
 const ALMANAC_TOP_LAND: f32 = 140.0;
 /// 左右布局：日历区域顶部 y（日历内部以 128.5 为头部 y，平移后落在该位置）
 const CAL_TOP_LAND: f32 = 40.0;
-/// 左右布局：天气详情弹窗打开时的最小高度（容纳 440 高的弹窗与 12 边距）
-const PANEL_H_LAND: f32 = 452.0;
 /// 左右布局：6 行月历底部的自然面板高度（不再为弹窗预留整块底部空白）
 const PANEL_H_LAND_CAL: f32 = CAL_TOP_LAND - 128.5 + 186.5 + 6.0 * 42.0 + 5.0 * 2.0 + 12.0;
-/// 左右布局：悬停天气卡（含阴影）展开时的面板高度
-const PANEL_H_LAND_WXC: f32 = 440.0;
 
 pub const WEIGHT_NORMAL: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight(500);
@@ -334,26 +330,32 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
     if card_vis && card_ok {
         let ce = if ui.hover_wx { 1.0 } else { ui.wxc.eased() };
         let card_alpha = if ui.hover_wx { 1.0 } else { ui.wxc.v };
+        // 悬停卡固定在天气按钮下方；横版使用横向紧凑卡（330×138），整体落在主面板内部，
+        // 窗口尺寸绝不随悬停改变（底部贴任务栏定位，改变高度会导致内容位移 → 抖动循环）
+        let card_y = 125.5f32;
+        let card_x = if ui.landscape { 20.0f32 } else { 18.0f32 };
+        let card_w = if ui.landscape { ui_wx::CARD_W_LAND } else { ui_wx::CARD_W };
         let m = if ui.hover_wx {
             Matrix3x2::identity()
         } else {
             let k = 0.985 + 0.015 * ce;
             let ty = -5.0 * (1.0 - ce);
-            Matrix3x2::translation(-18.0, -125.5) * Matrix3x2::scale(k, k) * Matrix3x2::translation(18.0, 125.5 + ty)
+            Matrix3x2::translation(-card_x, -card_y) * Matrix3x2::scale(k, k) * Matrix3x2::translation(card_x, card_y + ty)
         };
         p.set_alpha(card_alpha);
         s.set_transform(&(m * base));
+        let land = ui.landscape;
         let ch = match &ui.wx {
-            WxView::Ok(w) => ui_wx::draw_wx_card(p, s, 18.0, 125.5, w, true),
-            WxView::Loading { city } => ui_wx::draw_wx_card_msg(p, s, 18.0, 125.5, city, None, true, true),
+            WxView::Ok(w) => ui_wx::draw_wx_card(p, s, card_x, card_y, w, true, land),
+            WxView::Loading { city } => ui_wx::draw_wx_card_msg(p, s, card_x, card_y, card_w, city, None, true, true),
             WxView::Error { city, msg } => {
                 let mm = if msg.is_empty() { None } else { Some(msg.as_str()) };
-                ui_wx::draw_wx_card_msg(p, s, 18.0, 125.5, city, mm, false, true)
+                ui_wx::draw_wx_card_msg(p, s, card_x, card_y, card_w, city, mm, false, true)
             }
         };
         // 卡片与上方 12px 桥接区（CSS .wxc::before）保持 hover
         if matches!(ui.hover, Some(Hot::WxTrigger) | Some(Hot::WxCard)) || ui.hover_wx {
-            ui.add_hot(Hot::WxCard, 18.0, 125.5 - 12.0, ui_wx::CARD_W, ch + 12.0);
+            ui.add_hot(Hot::WxCard, card_x, card_y - 12.0, card_w, ch + 12.0);
         }
         s.set_transform(&base);
         p.set_alpha(1.0);
@@ -374,8 +376,9 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
     // 天气详情弹窗（遮罩 + 居中弹窗，独立浮层）
     if let Some(md) = &ui.wxw {
         if let WxView::Ok(w) = &ui.wx {
-            let width = (pw - 36.0).min(ui_wx::WXW_W);
-            let h = ui_wx::wxw_height(p, w, md.tab, width);
+            // 横版弹窗为 652×~273 横向版式，直接居中于主面板内，不撑高窗口
+            let width = if ui.landscape { ui_wx::WXW_W_LAND.min(pw - 24.0) } else { (pw - 36.0).min(ui_wx::WXW_W) };
+            let h = if ui.landscape { ui_wx::wxw_height_land(p, w) } else { ui_wx::wxw_height(p, w, md.tab, width) };
             let x = (pw - width) / 2.0;
             let y = (ph - h) / 2.0;
             let (pm, pd) = match md.anim.start {
@@ -399,7 +402,7 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
                 * Matrix3x2::translation(x + width / 2.0, y + h / 2.0 + ty);
             p.set_alpha(pd);
             s.set_transform(&(m * base));
-            ui_wx::draw_wx_window(p, s, ui, x, y, width, w, md.tab, true);
+            ui_wx::draw_wx_window(p, s, ui, x, y, width, w, md.tab, true, ui.landscape);
             s.set_transform(&base);
             p.set_alpha(1.0);
         }
@@ -807,28 +810,22 @@ fn almanac_metrics(p: &Painter, ui: &Ui, top: f32) -> AlmanacMetrics {
 }
 
 /// 当前选中日期的面板总高度（内容超出 668 时向下扩展）。
-/// 左右布局下按主内容自适应，避免底部大片留白；仅天气弹窗 / 悬停卡 / 设置页按需增高。
+/// 左右布局下按主内容（月历 / 黄历、设置页）决定；天气悬停卡与详情弹窗均完整绘制在面板内部，
+/// 绝不因悬停或打开弹窗改变窗口高度，从根上避免 hover→增高→位移→离开的抖动循环。
+pub fn panel_height_main_land(p: &Painter, ui: &Ui) -> f32 {
+    let m = almanac_metrics(p, ui, ALMANAC_TOP);
+    (ALMANAC_TOP_LAND + m.card_h + 12.0).max(PANEL_H_LAND_CAL)
+}
+
 pub fn panel_height(p: &Painter, ui: &Ui) -> f32 {
     if ui.landscape {
         if let Some(st) = &ui.settings {
             return ui_settings::panel_height(p, st, ui);
         }
-        let m = almanac_metrics(p, ui, ALMANAC_TOP);
-        let mut h = (ALMANAC_TOP_LAND + m.card_h + 12.0).max(PANEL_H_LAND_CAL);
-        if ui.wxw.is_some() {
-            h = h.max(PANEL_H_LAND);
-        }
-        if ui.hover_wx
-            || ui.wxc.v > 0.001
-            || matches!(ui.hover, Some(Hot::WxTrigger) | Some(Hot::WxCard))
-        {
-            h = h.max(PANEL_H_LAND_WXC);
-        }
-        h
-    } else {
-        let m = almanac_metrics(p, ui, ALMANAC_TOP);
-        (ALMANAC_TOP + m.card_h + 12.0).max(PANEL_H)
+        return panel_height_main_land(p, ui);
     }
+    let m = almanac_metrics(p, ui, ALMANAC_TOP);
+    (ALMANAC_TOP + m.card_h + 12.0).max(PANEL_H)
 }
 
 fn draw_almanac_inner(p: &Painter, s: &DrawingSession, ui: &Ui) {

@@ -77,7 +77,6 @@ const HDR_H: f32 = 80.0;
 const PAD_X: f32 = 16.0;
 const COL_GAP: f32 = 20.0;
 const PAD_BOTTOM: f32 = 12.0;
-const LABEL_H: f32 = 15.0;
 /// 分组标题 y
 const LABEL_TOP: f32 = 16.0;
 /// 天气位置两个选项（同一行）
@@ -156,33 +155,62 @@ fn weather_end_y(st: &Settings) -> f32 {
     }
 }
 
-/// 竖版单列时「通用」区第一张卡片的 y
-fn gen_cards_1col(st: &Settings) -> f32 {
-    weather_end_y(st) + 14.0 + LABEL_H + 7.0
+/// 天气位置块整体下移偏移（局部坐标仍为 LABEL_TOP / OPTS_TOP / CITY_*）
+/// 竖版：通用在上，天气位置排在通用卡片下方 14px 处
+fn weather_offset_1col(p: &Painter, ui: &Ui, col_w: f32) -> f32 {
+    let gen_end = GEN_CARDS_2COL + gen_cards_h(p, ui, col_w);
+    gen_end + 14.0 - LABEL_TOP
+}
+
+/// 搜索建议框在内容坐标中的底部（用于预留空间，避免遮挡或被裁切）
+fn suggest_bottom(st: &Settings, y_off: f32, land: bool) -> f32 {
+    let sy = CITY_SEARCH_Y + 32.0 + 5.0 + y_off;
+    let box_h = match &st.suggest {
+        Some(list) if !(land && !list.is_empty()) => 8.0 + list.len() as f32 * 28.25,
+        _ if land => 8.0 + 3.0 * 28.25,
+        _ => 8.0 + 32.0,
+    };
+    sy + box_h + 4.0
 }
 
 /// 横版设置页内容总高度（供窗口自适应高度使用）
 pub fn panel_height(p: &Painter, st: &Settings, ui: &Ui) -> f32 {
     let pw = ui.panel_w();
-    let col_w = (pw - PAD_X * 2.0 - COL_GAP) / 2.0;
+    let col_w = if ui.landscape {
+        (pw - PAD_X * 2.0 - COL_GAP) / 2.0
+    } else {
+        pw - PAD_X * 2.0
+    };
     let content_h = match st.tab {
         StTab::General => general_content_h(p, st, ui, col_w),
         StTab::About => about_content_h(ui),
     };
-    HDR_H + content_h + PAD_BOTTOM
+    let h = HDR_H + content_h + PAD_BOTTOM;
+    if ui.landscape {
+        // 横版设置页不低于主面板自然高度，打开设置时窗口不跳动
+        h.max(crate::ui::panel_height_main_land(p, ui))
+    } else {
+        h
+    }
 }
 
 fn general_content_h(p: &Painter, st: &Settings, ui: &Ui, col_w: f32) -> f32 {
     if ui.landscape {
-        // 横版：左列天气位置，右列通用（两列顶部对齐）；指定城市为两列三行建议预留高度
-        let mut left = weather_end_y(st);
+        // 横版：左列通用，右列天气位置（两列顶部对齐）；天气列下方为两列搜索建议预留空间
+        let gen_h = GEN_CARDS_2COL + gen_cards_h(p, ui, col_w);
+        let mut wx_end = weather_end_y(st);
         if st.mode == WxMode::City {
-            left = left.max(CITY_SEARCH_Y + 32.0 + 5.0 + 8.0 + 3.0 * 28.25);
+            wx_end = wx_end.max(suggest_bottom(st, 0.0, true));
         }
-        let right = GEN_CARDS_2COL + gen_cards_h(p, ui, col_w);
-        left.max(right)
+        gen_h.max(wx_end)
     } else {
-        gen_cards_1col(st) + gen_cards_h(p, ui, col_w)
+        // 竖版：通用在上，天气位置在下
+        let w_off = weather_offset_1col(p, ui, col_w);
+        let mut end = w_off + weather_end_y(st);
+        if st.mode == WxMode::City {
+            end = end.max(suggest_bottom(st, w_off, false));
+        }
+        end
     }
 }
 
@@ -240,27 +268,35 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
     s.with_clip(&clip, || {
         match st.tab {
             StTab::General => {
-                with_col(s, &tf0, ui, col1_x, y0, || draw_weather(p, s, st, ui, col_w));
                 if land {
-                    with_col(s, &tf0, ui, col2_x, y0, || {
-                        let gy = GEN_CARDS_2COL;
+                    // 左列：通用
+                    with_col(s, &tf0, ui, col1_x, y0, || {
                         draw_general_label(p, s, LABEL_TOP);
-                        draw_general_cards(p, s, st, ui, 0.0, gy, col_w);
+                        draw_general_cards(p, s, st, ui, 0.0, GEN_CARDS_2COL, col_w);
+                    });
+                    // 右列：天气位置（含搜索建议与问号气泡）
+                    with_col(s, &tf0, ui, col2_x, y0, || {
+                        draw_weather(p, s, st, ui, col_w, 0.0);
+                        if st.mode == WxMode::City {
+                            draw_city_suggest(p, s, st, ui, col_w, 0.0);
+                        }
+                        draw_help_bubble(p, s, ui, 0.0);
                     });
                 } else {
-                    let gy = gen_cards_1col(st);
+                    // 竖版：上「通用」，下「天气位置」
                     with_col(s, &tf0, ui, col1_x, y0, || {
-                        draw_general_label(p, s, gy - LABEL_H - 7.0);
-                        draw_general_cards(p, s, st, ui, 0.0, gy, col_w);
+                        draw_general_label(p, s, LABEL_TOP);
+                        draw_general_cards(p, s, st, ui, 0.0, GEN_CARDS_2COL, col_w);
+                    });
+                    let w_off = weather_offset_1col(p, ui, col_w);
+                    with_col(s, &tf0, ui, col1_x, y0, || {
+                        draw_weather(p, s, st, ui, col_w, w_off);
+                        if st.mode == WxMode::City {
+                            draw_city_suggest(p, s, st, ui, col_w, w_off);
+                        }
+                        draw_help_bubble(p, s, ui, w_off);
                     });
                 }
-                // 搜索建议与问号气泡最后画（位于卡片之上）
-                with_col(s, &tf0, ui, col1_x, y0, || {
-                    if st.mode == WxMode::City {
-                        draw_city_suggest(p, s, st, ui, col_w);
-                    }
-                    draw_help_bubble(p, s, ui);
-                });
             }
             StTab::About => {
                 if land {
@@ -350,13 +386,13 @@ fn draw_radio(p: &Painter, s: &DrawingSession, x: f32, y: f32, checked: bool) {
 // 常规设置：左列（天气位置 + 指定城市）
 // ---------------------------------------------------------------------------
 
-fn draw_weather(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32) {
+fn draw_weather(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32, y_off: f32) {
     let t_label = Ts::new(11.5, W_NORMAL, 0.0).ls(0.4);
-    let lw = p.text(s, 0.0, LABEL_TOP, "天气位置", &t_label, pal().text3);
+    let lw = p.text(s, 0.0, LABEL_TOP + y_off, "天气位置", &t_label, pal().text3);
 
     // 问号：悬停显示天气来源与定位说明
     let hx = lw + 4.0;
-    let hy = LABEL_TOP + 0.5;
+    let hy = LABEL_TOP + 0.5 + y_off;
     ui.add_hot(Hot::Help, hx, hy, 14.0, 14.0);
     let hh = if matches!(ui.hover, Some(Hot::Help)) { 1.0 } else { ui.ham(Hot::Help) };
     p.fill_ellipse(
@@ -390,7 +426,7 @@ fn draw_weather(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: 
     ];
     for (i, (mode, title, desc)) in opts.iter().enumerate() {
         let x = i as f32 * (cw + OPT_GAP);
-        let y = OPTS_TOP;
+        let y = OPTS_TOP + y_off;
         let checked = st.mode == *mode;
         ui.add_hot(Hot::Opt(*mode), x, y, cw, OPT_H);
         if checked {
@@ -406,19 +442,20 @@ fn draw_weather(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: 
     }
 
     if st.mode == WxMode::City {
-        draw_city_area(p, s, st, ui, col_w);
+        draw_city_area(p, s, st, ui, col_w, y_off);
     }
 }
 
-fn draw_city_area(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32) {
+fn draw_city_area(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32, y_off: f32) {
     // 当前城市
     let t_cur = Ts::new(12.0, W_NORMAL, 0.0);
     let t_cur_b = Ts::new(12.0, W_SEMI, 0.0);
-    let lw = p.text(s, 2.0, CITY_CUR_Y, "当前城市：", &t_cur, pal().text2);
-    p.text(s, 2.0 + lw, CITY_CUR_Y, &st.city_name, &t_cur_b, pal().text);
+    let cy_y = CITY_CUR_Y + y_off;
+    let lw = p.text(s, 2.0, cy_y, "当前城市：", &t_cur, pal().text2);
+    p.text(s, 2.0 + lw, cy_y, &st.city_name, &t_cur_b, pal().text);
 
     // 搜索框
-    let (bx, by, bw, bh) = (0.0f32, CITY_SEARCH_Y, col_w, 32.0f32);
+    let (bx, by, bw, bh) = (0.0f32, CITY_SEARCH_Y + y_off, col_w, 32.0f32);
     ui.add_hot(Hot::StInput, bx, by, bw, bh);
     p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().surface);
     if st.focus {
@@ -446,18 +483,19 @@ fn draw_city_area(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w
         let ts = if active { &t_chip_b } else { &t_chip };
         let tw = p.text_width(ts, name);
         let cw = tw + 18.0;
-        ui.add_hot(Hot::StChip(i), cx, CITY_CHIPS_Y, cw, 23.5);
+        let ch_y = CITY_CHIPS_Y + y_off;
+        ui.add_hot(Hot::StChip(i), cx, ch_y, cw, 23.5);
         let hv = if active { 0.0 } else { ui.ham(Hot::StChip(i)) };
         if active {
-            p.fill_rrect(s, cx, CITY_CHIPS_Y, cw, 23.5, 6.0, pal().accent_soft);
+            p.fill_rrect(s, cx, ch_y, cw, 23.5, 6.0, pal().accent_soft);
         } else {
-            p.fill_rrect(s, cx, CITY_CHIPS_Y, cw, 23.5, 6.0, mix(pal().chip_soft, pal().chip_soft_hover, hv));
+            p.fill_rrect(s, cx, ch_y, cw, 23.5, 6.0, mix(pal().chip_soft, pal().chip_soft_hover, hv));
         }
         let th = p.text_height(ts);
         p.text(
             s,
             cx + 9.0,
-            CITY_CHIPS_Y + (23.5 - th) / 2.0 + 1.0,
+            ch_y + (23.5 - th) / 2.0 + 1.0,
             name,
             ts,
             if active { pal().accent_text } else { mix(pal().text2, pal().accent_text, hv) },
@@ -466,10 +504,10 @@ fn draw_city_area(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w
     }
 }
 
-fn draw_city_suggest(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32) {
+fn draw_city_suggest(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32, y_off: f32) {
     let Some(list) = &st.suggest else { return };
     let sx = 0.0f32;
-    let sy = CITY_SEARCH_Y + 32.0 + 5.0;
+    let sy = CITY_SEARCH_Y + 32.0 + 5.0 + y_off;
     let sw = col_w;
     let item_h = 28.25f32;
     // 横版下搜索建议排成两列（最多 6 条 / 3 行），避免面板过度增高或需要滚动
@@ -542,7 +580,7 @@ fn draw_city_suggest(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, co
     }
 }
 
-fn draw_help_bubble(p: &Painter, s: &DrawingSession, ui: &Ui) {
+fn draw_help_bubble(p: &Painter, s: &DrawingSession, ui: &Ui, y_off: f32) {
     let hh = if matches!(ui.hover, Some(Hot::Help)) { 1.0 } else { ui.ham(Hot::Help) };
     if hh <= 0.001 {
         return;
@@ -550,7 +588,7 @@ fn draw_help_bubble(p: &Painter, s: &DrawingSession, ui: &Ui) {
     let t_label = Ts::new(11.5, W_NORMAL, 0.0).ls(0.4);
     let lw = p.text_width(&t_label, "天气位置");
     let hx = lw + 4.0;
-    let hy = LABEL_TOP + 0.5;
+    let hy = LABEL_TOP + 0.5 + y_off;
     let t_pop = Ts::new(11.5, W_NORMAL, POP_LH);
     let th = wrap_h(p, HELP_TEXT, HELP_W - 22.0, &t_pop, POP_LH);
     let (bx, by, bw, bh) = (hx - 6.0, hy + 14.0 + 5.0, HELP_W, th + 18.0);

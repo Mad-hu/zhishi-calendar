@@ -232,7 +232,12 @@ impl Ui {
     fn click(&mut self, h: Hot) {
         // 1) 具体控件行为
         match h {
-            Hot::Titlebar | Hot::WxCard | Hot::WxwDialog | Hot::PickerBg | Hot::SettingsBg | Hot::SgBox | Hot::Help => {}
+            Hot::Titlebar | Hot::WxwDialog | Hot::PickerBg | Hot::SettingsBg | Hot::SgBox | Hot::Help => {}
+            Hot::WxCard => {
+                if matches!(self.wx, WxView::Ok(_)) {
+                    self.open_modal();
+                }
+            }
             Hot::SettingsBtn => self.open_settings(),
             Hot::CloseBtn => self.acts.push(Act::CloseWindow),
             Hot::WxTrigger => {
