@@ -2,6 +2,12 @@
 
 本文件记录知时日历各版本的主要变更。
 
+## [1.1.3] - 2026-12-25
+
+### 修复
+
+- **退出时不再误重新接管时钟**：消息循环在收到退出消息后还会再执行一帧渲染，此前该帧里的定时检查（每 3 秒）可能在已还原时钟、卸载钩子后又重新附着一次，随后进程退出令 DLL 从 explorer 卸载、时钟窗口过程指针悬空，explorer 绘制时钟时会因 CFG 校验失败崩溃重启。现在退出流程会先置位「正在退出」，禁止任何再次附着。
+
 ## [1.1.2] - 2026-12-25
 
 ### 修复
@@ -48,3 +54,4 @@
 [1.0.0]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.0.0
 [1.1.1]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.1
 [1.1.2]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.2
+[1.1.3]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.3

@@ -603,6 +603,8 @@ struct App {
 
     /// 上次检查系统深浅色（跟随系统时周期刷新）
     last_theme_check: Option<Instant>,
+    /// 正在退出：已还原时钟并卸载钩子，禁止任何再次附着（消息循环收尾还会再跑一帧 render）
+    quitting: bool,
 
     // 自动更新
     update_zip: Option<(String, std::path::PathBuf)>,
@@ -1040,7 +1042,7 @@ impl App {
 
     /// 确保任务栏时钟已被接管：DLL 缺失/任务栏重建/explorer 重启时自动重试。
     fn ensure_clock(&mut self, now: f64) {
-        if now - self.last_clock_check < 3.0 {
+        if self.quitting || now - self.last_clock_check < 3.0 {
             return;
         }
         self.last_clock_check = now;
@@ -1124,6 +1126,7 @@ impl App {
 
     /// 退出前恢复任务栏时钟原样并卸载钩子。
     fn stop_clock(&mut self) {
+        self.quitting = true;
         unsafe {
             let hk = MOUSE_HOOK.swap(0, Ordering::Relaxed);
             if hk != 0 {
@@ -1673,6 +1676,7 @@ fn run() -> windows_canvas::Result<()> {
         clock_hook: 0,
         last_clock_check: -100.0,
         last_theme_check: None,
+        quitting: false,
         update_zip: None,
         update_started: false,
         stale_detach_tries: 0,
