@@ -1,12 +1,13 @@
-//! 设置覆盖层：常规设置（自动定位 / 指定城市 + 搜索建议）与关于页。
+//! 设置覆盖层：常规设置（布局 / 天气位置 / 外观 / 开机自启）与关于页。
+//! 固定头部之下为可滚动内容区；左右布局（横版）下保持横向宽度、常规与关于均分两列展示。
 
-use windows_canvas::{DrawingSession, Matrix3x2, Vector2};
+use windows_canvas::{DrawingSession, Matrix3x2, Rect, Vector2};
 
 use crate::gfx::{fw, Painter, Ts, W_BOLD, W_NORMAL, W_SEMI};
 use crate::icons;
-use crate::theme::*;
 use crate::interact::Hot;
-use crate::ui::{Ui, PANEL_W};
+use crate::theme::*;
+use crate::ui::Ui;
 #[cfg(not(feature = "store"))]
 use crate::update::UpdateUi;
 
@@ -44,6 +45,8 @@ pub struct Settings {
     pub chips: Vec<&'static str>,
     /// 开机自动启动
     pub auto_start: bool,
+    /// 内容区滚动偏移（像素）
+    pub scroll: f32,
 }
 
 pub const QUICK_CITIES: [&str; 6] = ["北京", "上海", "广州", "深圳", "杭州", "成都"];
@@ -60,9 +63,112 @@ impl Settings {
             focus: false,
             chips: QUICK_CITIES.to_vec(),
             auto_start: true,
+            scroll: 0.0,
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 布局常量（内容坐标，y=0 为固定头部下沿）
+// ---------------------------------------------------------------------------
+
+/// 固定头部高度：返回 + 标题 + 标签页
+const HDR_H: f32 = 80.0;
+const PAD_X: f32 = 16.0;
+const COL_GAP: f32 = 20.0;
+const PAD_BOTTOM: f32 = 12.0;
+const LABEL_H: f32 = 15.0;
+/// 分组标题 y
+const LABEL_TOP: f32 = 16.0;
+/// 天气位置两个选项（同一行）
+const OPTS_TOP: f32 = 38.0;
+const OPT_H: f32 = 52.0;
+const OPT_GAP: f32 = 8.0;
+/// 指定城市：当前城市 / 搜索框 / 快捷城市
+const CITY_CUR_Y: f32 = 102.0;
+const CITY_SEARCH_Y: f32 = 126.0;
+const CITY_CHIPS_Y: f32 = 168.0;
+const CITY_END: f32 = 191.5;
+/// 卡片（开机自启 / 外观）高度与间距
+const CARD_H: f32 = 54.0;
+const CARD_GAP: f32 = 8.0;
+/// 两列时右列第一张卡片 / 竖版单列「通用」区第一张卡片的 y
+const GEN_CARDS_2COL: f32 = 38.0;
+
+const HELP_TEXT: &str = "天气数据来自 Open-Meteo（备用源 wttr.in，均失败时显示上次缓存）。自动定位通过 IP 归属地估算城市，仅用于获取天气，不会保存或上传。";
+const HELP_W: f32 = 238.0;
+const POP_LH: f32 = 18.4;
+
+// ---------------------------------------------------------------------------
+// 高度计算（与绘制共用同一套逻辑）
+// ---------------------------------------------------------------------------
+
+fn wrap_h(p: &Painter, text: &str, max_w: f32, ts: &Ts, line_h: f32) -> f32 {
+    let l = p.fonts.layout_wrap(ts, text, max_w);
+    let h = l.metrics().height;
+    if h > 1.0 { h } else { line_h }
+}
+
+/// 「布局」说明文案（随当前选择与生效布局变化）
+fn layout_desc(ui: &Ui, idx: u8) -> String {
+    match idx {
+        1 => "竖版：始终使用上下布局".to_string(),
+        2 => "左右：左列天气、时间与黄历，右列月历；设置页保持横向宽度并自动分两列".to_string(),
+        _ => format!(
+            "自动：窗口高度不足时切换为左右布局（当前{}）",
+            if ui.landscape { "左右" } else { "竖版" }
+        ),
+    }
+}
+
+fn layout_card_h(p: &Painter, ui: &Ui, col_w: f32) -> f32 {
+    let d = layout_desc(ui, ui.layout);
+    let t = Ts::new(11.5, W_NORMAL, 16.1);
+    let h = wrap_h(p, &d, col_w - 28.0, &t, 16.1);
+    10.0 + 26.0 + 8.0 + h + 10.0
+}
+
+fn gen_cards_h(p: &Painter, ui: &Ui, col_w: f32) -> f32 {
+    CARD_H * 2.0 + CARD_GAP * 2.0 + layout_card_h(p, ui, col_w)
+}
+
+/// 天气位置区（含城市搜索区）的高度
+fn weather_end_y(st: &Settings) -> f32 {
+    if st.mode == WxMode::City {
+        CITY_END
+    } else {
+        OPTS_TOP + OPT_H
+    }
+}
+
+/// 竖版单列时「通用」区第一张卡片的 y
+fn gen_cards_1col(st: &Settings) -> f32 {
+    weather_end_y(st) + 14.0 + LABEL_H + 7.0
+}
+
+fn general_content_h(p: &Painter, st: &Settings, ui: &Ui, col_w: f32) -> f32 {
+    if ui.landscape {
+        // 横版：左列天气位置，右列通用（两列顶部对齐）
+        let left = weather_end_y(st);
+        let right = GEN_CARDS_2COL + gen_cards_h(p, ui, col_w);
+        left.max(right)
+    } else {
+        gen_cards_1col(st) + gen_cards_h(p, ui, col_w)
+    }
+}
+
+fn about_content_h(ui: &Ui) -> f32 {
+    if ui.landscape {
+        // 两列：左列 hero，右列信息列表 + 项目主页
+        14.0 + 178.0 + 8.0 + 154.0
+    } else {
+        422.0 + 154.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
 
 pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
     let tf0 = s.transform();
@@ -80,13 +186,91 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
         180.0,
         &[(0.0, pal().panel_top), (1.0, pal().panel_bottom)],
     );
-    // 宽面板（左右布局）时设置内容在水平方向居中，命中区同步平移
-    let dx = (pw - PANEL_W) / 2.0;
-    if dx > 0.001 {
-        s.set_transform(&(Matrix3x2::translation(dx, 0.0) * tf0));
-        ui.hot_off.set((dx, 0.0));
+
+    let land = ui.landscape;
+    let col_w = if land {
+        (pw - PAD_X * 2.0 - COL_GAP) / 2.0
+    } else {
+        pw - PAD_X * 2.0
+    };
+    let col1_x = PAD_X;
+    let col2_x = PAD_X + col_w + COL_GAP;
+
+    let view_h = (ph - HDR_H).max(1.0);
+    let content_h = match st.tab {
+        StTab::General => general_content_h(p, st, ui, col_w),
+        StTab::About => about_content_h(ui),
+    };
+    let max_scroll = (content_h + PAD_BOTTOM - view_h).max(0.0);
+    ui.settings_max_scroll.set(max_scroll);
+    let scroll = st.scroll.clamp(0.0, max_scroll);
+    let y0 = HDR_H - scroll;
+
+    // 内容区：裁剪在固定头部下方
+    let clip = Rect::from_xywh(0.0, HDR_H, pw, view_h);
+    s.with_clip(&clip, || {
+        match st.tab {
+            StTab::General => {
+                with_col(s, &tf0, ui, col1_x, y0, || draw_weather(p, s, st, ui, col_w));
+                if land {
+                    with_col(s, &tf0, ui, col2_x, y0, || {
+                        let gy = GEN_CARDS_2COL;
+                        draw_general_label(p, s, LABEL_TOP);
+                        draw_general_cards(p, s, st, ui, 0.0, gy, col_w);
+                    });
+                } else {
+                    let gy = gen_cards_1col(st);
+                    with_col(s, &tf0, ui, col1_x, y0, || {
+                        draw_general_label(p, s, gy - LABEL_H - 7.0);
+                        draw_general_cards(p, s, st, ui, 0.0, gy, col_w);
+                    });
+                }
+                // 搜索建议与问号气泡最后画（位于卡片之上）
+                with_col(s, &tf0, ui, col1_x, y0, || {
+                    if st.mode == WxMode::City {
+                        draw_city_suggest(p, s, st, ui, col_w);
+                    }
+                    draw_help_bubble(p, s, ui);
+                });
+            }
+            StTab::About => {
+                if land {
+                    with_col(s, &tf0, ui, col1_x, y0, || draw_about_left(p, s, col_w, 246.0));
+                    with_col(s, &tf0, ui, col2_x, y0, || draw_about_right(p, s, ui, col_w, 14.0, 200.0));
+                } else {
+                    with_col(s, &tf0, ui, col1_x, y0, || draw_about_left(p, s, col_w, 399.5));
+                    with_col(s, &tf0, ui, col1_x, y0, || draw_about_right(p, s, ui, col_w, 207.5, 422.0));
+                }
+            }
+        }
+    });
+
+    // 细滚动条（内容超出时）
+    if max_scroll > 0.5 {
+        let tx = pw - 8.0;
+        let tt = HDR_H + 6.0;
+        let th = view_h - 12.0;
+        p.fill_rrect(s, tx, tt, 4.0, th, 2.0, pal().line(0.05));
+        let visible = view_h / (content_h + PAD_BOTTOM).max(1.0);
+        let thumb_h = (th * visible).clamp(28.0, th);
+        let ty = tt + (th - thumb_h) * (scroll / max_scroll);
+        p.fill_rrect(s, tx, ty, 4.0, thumb_h, 2.0, pal().line(0.22));
     }
 
+    // 固定头部：返回 + 标题 + 标签页（后登记命中区，优先于滚动内容）
+    draw_header(p, s, st, ui);
+}
+
+/// 在平移后的列坐标中绘制（内容坐标 → 屏幕），命中区同步偏移。
+fn with_col(s: &DrawingSession, tf: &Matrix3x2, ui: &Ui, x: f32, y0: f32, f: impl FnOnce()) {
+    s.set_transform(&(Matrix3x2::translation(x, y0) * *tf));
+    ui.hot_off.set((x, y0));
+    f();
+    ui.hot_off.set((0.0, 0.0));
+    s.set_transform(tf);
+}
+
+fn draw_header(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
     // 顶栏：返回 + 标题
     ui.add_hot(Hot::StBack, 12.0, 12.0, 28.0, 28.0);
     let bh = ui.ham(Hot::StBack);
@@ -117,15 +301,6 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
         p.text(s, tx + 12.0, 50.0 + (30.0 - th) / 2.0 + 1.0, label, &t_tab, col);
         tx += bw + 4.0;
     }
-
-    match st.tab {
-        StTab::General => draw_general(p, s, st, ui),
-        StTab::About => draw_about(p, s, ui),
-    }
-    if dx > 0.001 {
-        ui.hot_off.set((0.0, 0.0));
-        s.set_transform(&tf0);
-    }
 }
 
 fn draw_radio(p: &Painter, s: &DrawingSession, x: f32, y: f32, checked: bool) {
@@ -142,60 +317,217 @@ fn draw_radio(p: &Painter, s: &DrawingSession, x: f32, y: f32, checked: bool) {
     }
 }
 
-fn draw_general(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
-    // 分组标题
+// ---------------------------------------------------------------------------
+// 常规设置：左列（天气位置 + 指定城市）
+// ---------------------------------------------------------------------------
+
+fn draw_weather(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32) {
     let t_label = Ts::new(11.5, W_NORMAL, 0.0).ls(0.4);
-    p.text(s, 18.0, 97.0, "天气位置", &t_label, pal().text3);
+    let lw = p.text(s, 0.0, LABEL_TOP, "天气位置", &t_label, pal().text3);
 
-    let t_opt_t = Ts::new(13.0, W_SEMI, 16.9);
-    let t_opt_d = Ts::new(11.5, W_NORMAL, 15.525);
+    // 问号：悬停显示天气来源与定位说明
+    let hx = lw + 4.0;
+    let hy = LABEL_TOP + 0.5;
+    ui.add_hot(Hot::Help, hx, hy, 14.0, 14.0);
+    let hh = if matches!(ui.hover, Some(Hot::Help)) { 1.0 } else { ui.ham(Hot::Help) };
+    p.fill_ellipse(
+        s,
+        hx + 7.0,
+        hy + 7.0,
+        7.0,
+        7.0,
+        mix(pal().hover(0.08), pal().accent, hh),
+    );
+    let t_q = Ts::new(10.0, W_BOLD, 0.0);
+    let qw = p.text_width(&t_q, "?");
+    let qh = p.text_height(&t_q);
+    p.text(
+        s,
+        hx + 7.0 - qw / 2.0 - 0.2,
+        hy + 7.0 - qh / 2.0,
+        "?",
+        &t_q,
+        mix(pal().text2, WHITE, hh),
+    );
 
+    // 两个选项并排一行（等宽）
+    let cw = (col_w - OPT_GAP) / 2.0;
+    let t_opt_t = Ts::new(12.5, W_SEMI, 0.0);
+    let t_opt_d = Ts::new(11.0, W_NORMAL, 0.0);
+    let auto_desc = if st.geo_failed { "定位失败，已用北京" } else { "使用当前位置（默认）" };
     let opts = [
-        (
-            118.5f32,
-            st.mode == WxMode::Auto,
-            "自动定位",
-            if st.geo_failed {
-                "当前无法获取定位，已回退到默认城市（北京）".to_string()
-            } else {
-                "使用当前所在位置（默认）".to_string()
-            },
-        ),
-        (180.92f32, st.mode == WxMode::City, "指定城市", "手动选择一个固定城市".to_string()),
+        (WxMode::Auto, "自动定位", auto_desc),
+        (WxMode::City, "指定城市", "手动选择固定城市"),
     ];
-    for (oi, (y, checked, title, desc)) in opts.iter().enumerate() {
-        let (y, checked) = (*y, *checked);
-        let mode = if oi == 0 { WxMode::Auto } else { WxMode::City };
-        ui.add_hot(Hot::Opt(mode), 16.0, y, 340.0, 54.42);
+    for (i, (mode, title, desc)) in opts.iter().enumerate() {
+        let x = i as f32 * (cw + OPT_GAP);
+        let y = OPTS_TOP;
+        let checked = st.mode == *mode;
+        ui.add_hot(Hot::Opt(*mode), x, y, cw, OPT_H);
         if checked {
-            p.fill_rrect(s, 16.0, y, 340.0, 54.42, 10.0, pal().opt_sel_bg);
-            p.inset_border(s, 16.0, y, 340.0, 54.42, 10.0, pal().accent_border_strong, 1.5);
+            p.fill_rrect(s, x, y, cw, OPT_H, 10.0, pal().opt_sel_bg);
+            p.inset_border(s, x, y, cw, OPT_H, 10.0, pal().accent_border_strong, 1.5);
         } else {
-            p.fill_rrect(s, 16.0, y, 340.0, 54.42, 10.0, pal().surface);
-            p.inset_border(s, 16.0, y, 340.0, 54.42, 10.0, pal().line(0.06), 1.0);
+            p.fill_rrect(s, x, y, cw, OPT_H, 10.0, pal().surface);
+            p.inset_border(s, x, y, cw, OPT_H, 10.0, pal().line(0.06), 1.0);
         }
-        draw_radio(p, s, 28.0, y + 19.71, checked);
-        p.text(s, 53.0, y + 10.5, title, &t_opt_t, pal().text);
-        p.text(s, 53.0, y + 29.9, desc, &t_opt_d, pal().text3);
+        draw_radio(p, s, x + 10.0, y + 10.0, checked);
+        p.text(s, x + 32.0, y + 9.0, title, &t_opt_t, pal().text);
+        p.text_trim(s, x + 32.0, y + 28.0, cw - 38.0, desc, &t_opt_d, pal().text3);
     }
 
-    // 开机自动启动（开关）
+    if st.mode == WxMode::City {
+        draw_city_area(p, s, st, ui, col_w);
+    }
+}
+
+fn draw_city_area(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32) {
+    // 当前城市
+    let t_cur = Ts::new(12.0, W_NORMAL, 0.0);
+    let t_cur_b = Ts::new(12.0, W_SEMI, 0.0);
+    let lw = p.text(s, 2.0, CITY_CUR_Y, "当前城市：", &t_cur, pal().text2);
+    p.text(s, 2.0 + lw, CITY_CUR_Y, &st.city_name, &t_cur_b, pal().text);
+
+    // 搜索框
+    let (bx, by, bw, bh) = (0.0f32, CITY_SEARCH_Y, col_w, 32.0f32);
+    ui.add_hot(Hot::StInput, bx, by, bw, bh);
+    p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().surface);
+    if st.focus {
+        p.stroke_rrect(s, bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, 9.0, pal().accent_ring, 2.0);
+        p.stroke_rrect(s, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 7.5, pal().accent, 1.0);
+    } else {
+        p.inset_border(s, bx, by, bw, bh, 8.0, pal().line(0.10), 1.0);
+    }
+    let t_input = Ts::new(12.0, W_NORMAL, 0.0);
+    let ih = p.text_height(&t_input);
+    let iy = by + (bh - ih) / 2.0;
+    if st.query.is_empty() {
+        let t_ph = Ts::new(12.0, W_NORMAL, 0.0);
+        p.text_trim(s, bx + 11.0, iy, bw - 22.0, "搜索城市，如 上海 / 杭州 / 成都", &t_ph, pal().placeholder);
+    } else {
+        p.text(s, bx + 11.0, iy, &st.query, &t_input, pal().text);
+    }
+
+    // 快捷城市
+    let t_chip = Ts::new(11.5, W_NORMAL, 0.0);
+    let t_chip_b = Ts::new(11.5, W_SEMI, 0.0);
+    let mut cx = 0.0f32;
+    for (i, name) in st.chips.iter().enumerate() {
+        let active = *name == st.city_name;
+        let ts = if active { &t_chip_b } else { &t_chip };
+        let tw = p.text_width(ts, name);
+        let cw = tw + 18.0;
+        ui.add_hot(Hot::StChip(i), cx, CITY_CHIPS_Y, cw, 23.5);
+        let hv = if active { 0.0 } else { ui.ham(Hot::StChip(i)) };
+        if active {
+            p.fill_rrect(s, cx, CITY_CHIPS_Y, cw, 23.5, 6.0, pal().accent_soft);
+        } else {
+            p.fill_rrect(s, cx, CITY_CHIPS_Y, cw, 23.5, 6.0, mix(pal().chip_soft, pal().chip_soft_hover, hv));
+        }
+        let th = p.text_height(ts);
+        p.text(
+            s,
+            cx + 9.0,
+            CITY_CHIPS_Y + (23.5 - th) / 2.0 + 1.0,
+            name,
+            ts,
+            if active { pal().accent_text } else { mix(pal().text2, pal().accent_text, hv) },
+        );
+        cx += cw + 6.0;
+    }
+}
+
+fn draw_city_suggest(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32) {
+    let Some(list) = &st.suggest else { return };
+    let sx = 0.0f32;
+    let sy = CITY_SEARCH_Y + 32.0 + 5.0;
+    let sw = col_w;
+    let item_h = 28.25f32;
+    let sh = 8.0 + if list.is_empty() { 32.0 } else { item_h * list.len() as f32 };
+    ui.add_hot(Hot::SgBox, sx, sy, sw, sh);
+    p.shadow_rrect(s, sx, sy, sw, sh, 10.0, 14.0, 8.0, pal().pop_shadow());
+    p.fill_rrect(s, sx, sy, sw, sh, 10.0, pal().surface);
+    p.inset_border(s, sx, sy, sw, sh, 10.0, pal().line(0.07), 1.0);
+    if list.is_empty() {
+        let t_empty = Ts::new(12.0, W_NORMAL, 0.0);
+        let eh = p.text_height(&t_empty);
+        p.text_center(
+            s,
+            sx + sw / 2.0,
+            sy + 4.0 + (32.0 - eh) / 2.0,
+            &format!("没有找到“{}”", st.query),
+            &t_empty,
+            pal().text3,
+        );
+    } else {
+        let t_name = Ts::new(12.5, W_SEMI, 0.0);
+        let t_sub = Ts::new(11.0, W_NORMAL, 0.0);
+        for (i, it) in list.iter().enumerate() {
+            let iy = sy + 4.0 + i as f32 * item_h;
+            ui.add_hot(Hot::SgItem(i), sx + 4.0, iy, sw - 8.0, item_h);
+            let hv = ui.ham(Hot::SgItem(i));
+            if hv > 0.001 {
+                p.fill_rrect(s, sx + 4.0, iy, sw - 8.0, item_h, 6.0, mix(pal().surface, pal().surface_hover, hv));
+            }
+            let ny = iy + 6.0;
+            let nw = p.text(s, sx + 12.0, ny, &it.name, &t_name, pal().text);
+            let sub_x = sx + 12.0 + nw + 8.0;
+            let sub_w = (sx + sw - 12.0) - sub_x;
+            if sub_w > 0.0 && !it.sub.is_empty() {
+                let sub_y = ny + 1.0;
+                p.text_trim(s, sub_x, sub_y, sub_w, &it.sub, &t_sub, pal().text3);
+            }
+        }
+    }
+}
+
+fn draw_help_bubble(p: &Painter, s: &DrawingSession, ui: &Ui) {
+    let hh = if matches!(ui.hover, Some(Hot::Help)) { 1.0 } else { ui.ham(Hot::Help) };
+    if hh <= 0.001 {
+        return;
+    }
+    let t_label = Ts::new(11.5, W_NORMAL, 0.0).ls(0.4);
+    let lw = p.text_width(&t_label, "天气位置");
+    let hx = lw + 4.0;
+    let hy = LABEL_TOP + 0.5;
+    let t_pop = Ts::new(11.5, W_NORMAL, POP_LH);
+    let th = wrap_h(p, HELP_TEXT, HELP_W - 22.0, &t_pop, POP_LH);
+    let (bx, by, bw, bh) = (hx - 6.0, hy + 14.0 + 5.0, HELP_W, th + 18.0);
+    // 气泡覆盖住下方卡片，悬停气泡本身保持问号状态
+    ui.add_hot(Hot::Help, bx, hy + 14.0, bw, bh + 5.0);
+    p.shadow_rrect(s, bx, by, bw, bh, 9.0, 12.0, 6.0, pal().pop_shadow());
+    p.fill_rrect(s, bx, by, bw, bh, 9.0, pal().surface);
+    p.inset_border(s, bx, by, bw, bh, 9.0, pal().line(0.07), 1.0);
+    p.text_wrap(s, bx + 11.0, by + 9.0, HELP_W - 22.0, HELP_TEXT, &t_pop, pal().text2, POP_LH);
+}
+
+// ---------------------------------------------------------------------------
+// 常规设置：通用（开机自启 / 外观 / 布局）
+// ---------------------------------------------------------------------------
+
+fn draw_general_label(p: &Painter, s: &DrawingSession, y: f32) {
+    let t_label = Ts::new(11.5, W_NORMAL, 0.0).ls(0.4);
+    p.text(s, 0.0, y, "通用", &t_label, pal().text3);
+}
+
+fn draw_general_cards(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, x0: f32, y0: f32, col_w: f32) {
+    let t_opt_t = Ts::new(13.0, W_SEMI, 0.0);
+    let t_desc = Ts::new(11.5, W_NORMAL, 0.0);
+
+    // 开机自动启动
     {
-        let sy = 424.0f32;
-        let sh = 54.42f32;
-        ui.add_hot(Hot::AutoStart, 16.0, sy, 340.0, sh);
+        let sy = y0;
+        ui.add_hot(Hot::AutoStart, x0, sy, col_w, CARD_H);
         let hv = ui.ham(Hot::AutoStart);
-        p.fill_rrect(s, 16.0, sy, 340.0, sh, 10.0, pal().surface);
+        p.fill_rrect(s, x0, sy, col_w, CARD_H, 10.0, pal().surface);
         let border = if hv > 0.001 { mix(pal().line(0.06), pal().accent_text, hv * 0.6) } else { pal().line(0.06) };
-        p.inset_border(s, 16.0, sy, 340.0, sh, 10.0, border, 1.0);
-        p.text(s, 30.0, sy + 10.5, "开机自动启动", &t_opt_t, pal().text);
-        let t_st_d = Ts::new(11.5, W_NORMAL, 0.0);
-        p.text(s, 30.0, sy + 30.2, "登录 Windows 后自动在托盘运行", &t_st_d, pal().text3);
+        p.inset_border(s, x0, sy, col_w, CARD_H, 10.0, border, 1.0);
+        p.text(s, x0 + 14.0, sy + 10.5, "开机自动启动", &t_opt_t, pal().text);
+        p.text(s, x0 + 14.0, sy + 30.2, "登录 Windows 后自动在托盘运行", &t_desc, pal().text3);
         // 开关轨道与滑块
-        let tw = 40.0f32;
-        let th = 22.0f32;
-        let tx = 16.0 + 340.0 - 14.0 - tw;
-        let ty = sy + (sh - th) / 2.0;
+        let (tw, th) = (40.0f32, 22.0f32);
+        let tx = x0 + col_w - 14.0 - tw;
+        let ty = sy + (CARD_H - th) / 2.0;
         let on = st.auto_start;
         let track = if on { pal().accent } else { pal().toggle_off };
         p.fill_rrect(s, tx, ty, tw, th, 11.0, track);
@@ -205,163 +537,105 @@ fn draw_general(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
 
     // 外观：跟随系统 / 浅色 / 深色
     {
-        let ay = 492.0f32;
-        let ah = 54.42f32;
-        p.fill_rrect(s, 16.0, ay, 340.0, ah, 10.0, pal().surface);
-        p.inset_border(s, 16.0, ay, 340.0, ah, 10.0, pal().line(0.06), 1.0);
-        p.text(s, 30.0, ay + 10.5, "外观", &t_opt_t, pal().text);
-        let t_desc = Ts::new(11.5, W_NORMAL, 0.0);
-        p.text(s, 30.0, ay + 30.2, "自动跟随 Windows 深浅色", &t_desc, pal().text3);
-        let seg_w = 46.0f32;
-        let seg_h = 26.0f32;
-        let gp = 4.0f32;
-        let total = seg_w * 3.0 + gp * 2.0;
-        let sx = 16.0 + 340.0 - 10.0 - total;
-        let sy = ay + (ah - seg_h) / 2.0;
-        for (i, label) in ["自动", "浅色", "深色"].iter().enumerate() {
-            let idx = i as u8;
-            let x = sx + i as f32 * (seg_w + gp);
-            ui.add_hot(Hot::Theme(idx), x, sy, seg_w, seg_h);
-            let active = ui.theme == idx;
-            let hv = if active { 0.0 } else { ui.ham(Hot::Theme(idx)) };
-            if active {
-                p.fill_rrect(s, x, sy, seg_w, seg_h, 7.0, pal().accent);
-            } else {
-                p.fill_rrect(s, x, sy, seg_w, seg_h, 7.0, mix(pal().chip_soft, pal().chip_soft_hover, hv));
-            }
-            let ts = Ts::new(11.5, if active { W_SEMI } else { W_NORMAL }, 0.0);
-            let tw = p.text_width(&ts, label);
-            let th = p.text_height(&ts);
-            let col = if active { WHITE } else { mix(pal().text2, pal().text, hv) };
-            p.text(s, x + (seg_w - tw) / 2.0, sy + (seg_h - th) / 2.0, label, &ts, col);
-        }
+        let ay = y0 + CARD_H + CARD_GAP;
+        p.fill_rrect(s, x0, ay, col_w, CARD_H, 10.0, pal().surface);
+        p.inset_border(s, x0, ay, col_w, CARD_H, 10.0, pal().line(0.06), 1.0);
+        p.text(s, x0 + 14.0, ay + 10.5, "外观", &t_opt_t, pal().text);
+        let t_desc_str = match ui.theme {
+            1 => "始终使用浅色外观",
+            2 => "始终使用深色外观",
+            _ => "自动跟随 Windows 深浅色",
+        };
+        p.text(s, x0 + 14.0, ay + 30.2, t_desc_str, &t_desc, pal().text3);
+        draw_seg(p, s, ui, x0 + col_w - 10.0 - seg_total(), ay + (CARD_H - 26.0) / 2.0, ["自动", "浅色", "深色"], ui.theme, |i| Hot::Theme(i));
     }
 
-    let mut note_y = 251.34f32;
-    if st.mode == WxMode::City {
-        note_y = 348.84;
-        // 当前城市
-        let t_cur = Ts::new(12.0, W_NORMAL, 0.0);
-        let t_cur_b = Ts::new(12.0, W_SEMI, 0.0);
-        let lw = p.text(s, 18.0, 244.2, "当前城市：", &t_cur, pal().text2);
-        p.text(s, 18.0 + lw, 244.2, &st.city_name, &t_cur_b, pal().text);
-
-        // 搜索框
-        let (bx, by, bw, bh) = (16.0f32, 267.34f32, 340.0f32, 32.0f32);
-        ui.add_hot(Hot::StInput, bx, by, bw, bh);
-        p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().surface);
-        if st.focus {
-            p.stroke_rrect(s, bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, 9.0, pal().accent_ring, 2.0);
-            p.stroke_rrect(s, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 7.5, pal().accent, 1.0);
-        } else {
-            p.inset_border(s, bx, by, bw, bh, 8.0, pal().line(0.10), 1.0);
-        }
-        let t_input = Ts::new(12.0, W_NORMAL, 0.0);
-        let ih = p.text_height(&t_input);
-        let iy = by + (bh - ih) / 2.0;
-        if st.query.is_empty() {
-            let t_ph = Ts::new(12.0, W_NORMAL, 0.0);
-            p.text_trim(s, bx + 11.0, iy, bw - 22.0, "搜索城市，如 上海 / 杭州 / 成都", &t_ph, pal().placeholder);
-        } else {
-            p.text(s, bx + 11.0, iy, &st.query, &t_input, pal().text);
-        }
-
-        // 快捷城市
-        let t_chip = Ts::new(11.5, W_NORMAL, 0.0);
-        let t_chip_b = Ts::new(11.5, W_SEMI, 0.0);
-        let mut cx = 16.0f32;
-        for (i, name) in st.chips.iter().enumerate() {
-            let active = *name == st.city_name;
-            let ts = if active { &t_chip_b } else { &t_chip };
-            let tw = p.text_width(ts, name);
-            let cw = tw + 18.0;
-            ui.add_hot(Hot::StChip(i), cx, 309.34, cw, 23.5);
-            let hv = if active { 0.0 } else { ui.ham(Hot::StChip(i)) };
-            if active {
-                p.fill_rrect(s, cx, 309.34, cw, 23.5, 6.0, pal().accent_soft);
-            } else {
-                p.fill_rrect(s, cx, 309.34, cw, 23.5, 6.0, mix(pal().chip_soft, pal().chip_soft_hover, hv));
-            }
-            let th = p.text_height(ts);
-            p.text(s, cx + 9.0, 309.34 + (23.5 - th) / 2.0 + 1.0, name, ts, if active { pal().accent_text } else { mix(pal().text2, pal().accent_text, hv) });
-            cx += cw + 6.0;
-        }
-
-        // 搜索建议
-        if let Some(list) = &st.suggest {
-            let sx = 16.0f32;
-            let sy = 304.34f32;
-            let sw = 340.0f32;
-            let item_h = 28.25f32;
-            let sh = 8.0 + if list.is_empty() { 32.0 } else { item_h * list.len() as f32 };
-            ui.add_hot(Hot::SgBox, sx, sy, sw, sh);
-            p.shadow_rrect(s, sx, sy, sw, sh, 10.0, 14.0, 8.0, pal().pop_shadow());
-            p.fill_rrect(s, sx, sy, sw, sh, 10.0, pal().surface);
-            p.inset_border(s, sx, sy, sw, sh, 10.0, pal().line(0.07), 1.0);
-            if list.is_empty() {
-                let t_empty = Ts::new(12.0, W_NORMAL, 0.0);
-                let eh = p.text_height(&t_empty);
-                p.text_center(s, sx + sw / 2.0, sy + 4.0 + (32.0 - eh) / 2.0, &format!("没有找到“{}”", st.query), &t_empty, pal().text3);
-            } else {
-                let t_name = Ts::new(12.5, W_SEMI, 0.0);
-                let t_sub = Ts::new(11.0, W_NORMAL, 0.0);
-                for (i, it) in list.iter().enumerate() {
-                    let iy = sy + 4.0 + i as f32 * item_h;
-                    ui.add_hot(Hot::SgItem(i), sx + 4.0, iy, sw - 8.0, item_h);
-                    let hv = ui.ham(Hot::SgItem(i));
-                    if hv > 0.001 {
-                        p.fill_rrect(s, sx + 4.0, iy, sw - 8.0, item_h, 6.0, mix(pal().surface, pal().surface_hover, hv));
-                    }
-                    let ny = iy + 6.0;
-                    let nw = p.text(s, sx + 4.0 + 8.0, ny, &it.name, &t_name, pal().text);
-                    let sub_x = sx + 4.0 + 8.0 + nw + 8.0;
-                    let sub_w = (sx + sw - 4.0 - 8.0) - sub_x;
-                    if sub_w > 0.0 && !it.sub.is_empty() {
-                        let sub_y = ny + 1.0;
-                        p.text_trim(s, sub_x, sub_y, sub_w, &it.sub, &t_sub, pal().text3);
-                    }
-                }
-            }
-        }
+    // 布局：自动 / 竖版 / 左右（第二行展示当前说明，自动换行）
+    {
+        let ly = y0 + (CARD_H + CARD_GAP) * 2.0;
+        let lh = layout_card_h(p, ui, col_w);
+        p.fill_rrect(s, x0, ly, col_w, lh, 10.0, pal().surface);
+        p.inset_border(s, x0, ly, col_w, lh, 10.0, pal().line(0.06), 1.0);
+        p.text(s, x0 + 14.0, ly + 10.0 + (26.0 - p.text_height(&t_opt_t)) / 2.0, "布局", &t_opt_t, pal().text);
+        draw_seg(p, s, ui, x0 + col_w - 10.0 - seg_total(), ly + 10.0, ["自动", "竖版", "左右"], ui.layout, |i| Hot::Layout(i));
+        let d = layout_desc(ui, ui.layout);
+        let t_ld = Ts::new(11.5, W_NORMAL, 16.1);
+        p.text_wrap(s, x0 + 14.0, ly + 10.0 + 26.0 + 8.0, col_w - 28.0, &d, &t_ld, pal().text3, 16.1);
     }
-
-    // 底部说明
-    let t_note = Ts::new(11.0, W_NORMAL, 18.15);
-    p.text_wrap(
-        s,
-        16.0,
-        note_y,
-        340.0,
-        "天气数据来自 Open-Meteo。自动定位通过 IP 归属地估算城市，仅用于获取天气，不会保存或上传。",
-        &t_note,
-        pal().text3,
-        18.15,
-    );
 }
 
-fn draw_about(p: &Painter, s: &DrawingSession, ui: &Ui) {
+fn seg_total() -> f32 {
+    46.0 * 3.0 + 4.0 * 2.0
+}
+
+/// 三段式选择器（自动 / 浅色 / 深色 与 自动 / 竖版 / 左右 共用）。
+fn draw_seg(
+    p: &Painter,
+    s: &DrawingSession,
+    ui: &Ui,
+    sx: f32,
+    sy: f32,
+    labels: [&str; 3],
+    current: u8,
+    hot: impl Fn(u8) -> Hot,
+) {
+    let (seg_w, seg_h, gp) = (46.0f32, 26.0f32, 4.0f32);
+    for (i, label) in labels.iter().enumerate() {
+        let idx = i as u8;
+        let x = sx + i as f32 * (seg_w + gp);
+        let h = hot(idx);
+        ui.add_hot(h, x, sy, seg_w, seg_h);
+        let active = current == idx;
+        let hv = if active { 0.0 } else { ui.ham(h) };
+        if active {
+            p.fill_rrect(s, x, sy, seg_w, seg_h, 7.0, pal().accent);
+        } else {
+            p.fill_rrect(s, x, sy, seg_w, seg_h, 7.0, mix(pal().chip_soft, pal().chip_soft_hover, hv));
+        }
+        let ts = Ts::new(11.5, if active { W_SEMI } else { W_NORMAL }, 0.0);
+        let tw = p.text_width(&ts, label);
+        let th = p.text_height(&ts);
+        let col = if active { WHITE } else { mix(pal().text2, pal().text, hv) };
+        p.text(s, x + (seg_w - tw) / 2.0, sy + (seg_h - th) / 2.0, label, &ts, col);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 关于页
+// ---------------------------------------------------------------------------
+
+fn draw_about_left(p: &Painter, s: &DrawingSession, col_w: f32, foot_y: f32) {
+    let cx = col_w / 2.0;
     // Hero：Logo + 名称 + 版本
-    p.shadow_rrect(s, 158.0, 102.0, 56.0, 56.0, 15.0, 10.0, 7.0, rgba(0, 103, 192, 0.5));
-    p.fill_rrect_linear(s, 158.0, 102.0, 56.0, 56.0, 15.0, 135.0, &[(0.0, pal().about_logo_a), (1.0, pal().about_logo_b)]);
+    let lx = cx - 28.0;
+    let ly = 22.0;
+    p.shadow_rrect(s, lx, ly, 56.0, 56.0, 15.0, 10.0, 7.0, rgba(0, 103, 192, 0.5));
+    p.fill_rrect_linear(s, lx, ly, 56.0, 56.0, 15.0, 135.0, &[(0.0, pal().about_logo_a), (1.0, pal().about_logo_b)]);
     let t_logo = Ts::new(27.0, W_BOLD, 0.0).fam("STKaiti");
     let lw = p.text_width(&t_logo, "知");
     let lh = p.text_height(&t_logo);
-    p.text(s, 157.5 + (56.0 - lw) / 2.0, 99.5 + (56.0 - lh) / 2.0, "知", &t_logo, WHITE);
+    p.text(s, lx + (56.0 - lw) / 2.0 - 0.5, ly + (56.0 - lh) / 2.0 - 2.5, "知", &t_logo, WHITE);
 
     let t_name = Ts::new(17.0, W_BOLD, 0.0).ls(1.5);
-    p.text_center(s, 186.0, 168.5, "知时日历", &t_name, pal().text);
+    p.text_center(s, cx, 88.5, "知时日历", &t_name, pal().text);
     let t_ver = Ts::new(11.5, W_NORMAL, 0.0);
     let ver_text = format!("版本 {}", env!("CARGO_PKG_VERSION"));
-    p.text_center(s, 186.0, 194.3, &ver_text, &t_ver, pal().text3);
+    p.text_center(s, cx, 114.3, &ver_text, &t_ver, pal().text3);
 
     // 简介（两行居中）
     let t_desc = Ts::new(12.0, W_NORMAL, 21.0);
-    p.text_center(s, 186.0, 232.1, "一款轻量的 Windows 桌面日历小工具，", &t_desc, pal().text2);
-    p.text_center(s, 186.0, 253.1, "集月历、农历节气、法定节假日、黄历与天气于一体。", &t_desc, pal().text2);
+    p.text_center(s, cx, 152.1, "一款轻量的 Windows 桌面日历小工具，", &t_desc, pal().text2);
+    p.text_center(s, cx, 173.1, "集月历、农历节气、法定节假日、黄历与天气于一体。", &t_desc, pal().text2);
 
+    // 底部版权说明
+    let t_foot = Ts::new(11.0, W_NORMAL, 0.0);
+    p.text_center(s, cx, foot_y, "界面与图标为本项目原创 · 以 MIT 协议开源", &t_foot, pal().text3);
+}
+
+fn draw_about_right(p: &Painter, s: &DrawingSession, ui: &Ui, col_w: f32, list_y: f32, repo_y: f32) {
     // 信息列表
-    p.fill_rrect(s, 16.0, 287.5, 340.0, 178.0, 10.0, pal().surface);
-    p.inset_border(s, 16.0, 287.5, 340.0, 178.0, 10.0, pal().line(0.06), 1.0);
+    p.fill_rrect(s, 0.0, list_y, col_w, 178.0, 10.0, pal().surface);
+    p.inset_border(s, 0.0, list_y, col_w, 178.0, 10.0, pal().line(0.06), 1.0);
     let ver_v = format!("v{}", env!("CARGO_PKG_VERSION"));
     let rows = [
         ("版本号", ver_v.as_str()),
@@ -371,56 +645,52 @@ fn draw_about(p: &Painter, s: &DrawingSession, ui: &Ui) {
     ];
     let t_row = Ts::new(12.0, W_NORMAL, 0.0);
     let t_row_b = Ts::new(12.0, W_SEMI, 0.0);
-    let mut ry = 289.5f32;
-    for (i, (k, v)) in rows.iter().enumerate() {
+    let mut ry = list_y + 2.0;
+    for (k, v) in rows.iter() {
         let h = 35.0;
         let ty = ry + 9.75;
-        p.text(s, 28.0, ty, k, &t_row, pal().text2);
-        p.text_right(s, 344.0, ty, v, &t_row_b, pal().text);
-        let _ = i;
-        p.fill_rect(s, 28.0, ry + h - 1.0, 316.0, 1.0, pal().line(0.05));
+        p.text(s, 12.0, ty, k, &t_row, pal().text2);
+        p.text_right(s, col_w - 12.0, ty, v, &t_row_b, pal().text);
+        p.fill_rect(s, 12.0, ry + h - 1.0, col_w - 24.0, 1.0, pal().line(0.05));
         ry += h;
     }
     // 末行：软件更新（检查状态 / 「立即更新」按钮 / 失败重试）
-    draw_update_row(p, s, ui, ry, 36.0);
-
-    // 底部
-    let t_foot = Ts::new(11.0, W_NORMAL, 0.0);
-    p.text_center(s, 186.0, 479.5, "界面与图标为本项目原创 · 以 MIT 协议开源", &t_foot, pal().text3);
+    draw_update_row(p, s, ui, ry, 36.0, col_w);
 
     // 项目主页卡片：点击用默认浏览器打开仓库（完整版 / 商店版统一入口）
-    draw_repo_card(p, s, ui);
+    draw_repo_card(p, s, ui, repo_y, col_w);
 }
 
 /// 关于页信息列表的「软件更新」行：
 /// 平时显示状态（已是最新版本 / 下载中 / 检查失败可重试），新版本就绪后显示「立即更新」按钮。
 #[cfg(not(feature = "store"))]
-fn draw_update_row(p: &Painter, s: &DrawingSession, ui: &Ui, y: f32, h: f32) {
+fn draw_update_row(p: &Painter, s: &DrawingSession, ui: &Ui, y: f32, h: f32, w: f32) {
     let t_row = Ts::new(12.0, W_NORMAL, 0.0);
     let ty = y + 9.75;
-    p.text(s, 28.0, ty, "软件更新", &t_row, pal().text2);
+    let right = w - 12.0;
+    p.text(s, 12.0, ty, "软件更新", &t_row, pal().text2);
     match &ui.update {
         UpdateUi::Idle => {}
         UpdateUi::Checking => {
             let t = Ts::new(11.5, W_NORMAL, 0.0);
-            p.text_right(s, 344.0, ty + 0.3, "正在检查…", &t, pal().text3);
+            p.text_right(s, right, ty + 0.3, "正在检查…", &t, pal().text3);
         }
         UpdateUi::UpToDate => {
             let t = Ts::new(11.5, W_NORMAL, 0.0);
             let label = "已是最新版本";
-            let w = p.text_width(&t, label);
-            ui.add_hot(Hot::UpdateAction, 344.0 - w - 8.0, y, w + 12.0, h);
+            let tw = p.text_width(&t, label);
+            ui.add_hot(Hot::UpdateAction, right - tw - 8.0, y, tw + 12.0, h);
             let hv = ui.ham(Hot::UpdateAction);
-            p.text_right(s, 344.0, ty + 0.3, label, &t, mix(pal().text2, pal().accent_text, hv));
+            p.text_right(s, right, ty + 0.3, label, &t, mix(pal().text2, pal().accent_text, hv));
         }
         UpdateUi::Downloading { version } => {
             let t = Ts::new(11.5, W_NORMAL, 0.0);
             let label = format!("发现 v{version} · 下载中…");
-            p.text_right(s, 344.0, ty + 0.3, &label, &t, pal().text2);
+            p.text_right(s, right, ty + 0.3, &label, &t, pal().text2);
         }
         UpdateUi::Ready { version, .. } => {
             let (pw, ph) = (72.0f32, 24.0f32);
-            let px = 344.0 - pw;
+            let px = right - pw;
             let py = y + (h - ph) / 2.0;
             ui.add_hot(Hot::UpdateAction, px, py, pw, ph);
             let hv = ui.ham(Hot::UpdateAction);
@@ -434,57 +704,54 @@ fn draw_update_row(p: &Painter, s: &DrawingSession, ui: &Ui, y: f32, h: f32) {
             let vlabel = format!("发现 v{version}");
             let vw = p.text_width(&tv, &vlabel);
             let vx = px - 8.0 - vw;
-            if vx > 98.0 {
+            if vx > 82.0 {
                 p.text(s, vx, ty + 0.5, &vlabel, &tv, pal().text2);
             }
         }
         UpdateUi::Failed { .. } => {
             let t = Ts::new(11.5, W_NORMAL, 0.0);
             let label = "检查失败，点击重试";
-            let w = p.text_width(&t, label);
-            ui.add_hot(Hot::UpdateAction, 344.0 - w - 8.0, y, w + 12.0, h);
+            let tw = p.text_width(&t, label);
+            ui.add_hot(Hot::UpdateAction, right - tw - 8.0, y, tw + 12.0, h);
             let hv = ui.ham(Hot::UpdateAction);
-            p.text_right(s, 344.0, ty + 0.3, label, &t, mix(pal().text3, pal().accent_text, hv));
+            p.text_right(s, right, ty + 0.3, label, &t, mix(pal().text3, pal().accent_text, hv));
         }
     }
 }
 
 #[cfg(feature = "store")]
-fn draw_update_row(p: &Painter, s: &DrawingSession, _ui: &Ui, y: f32, h: f32) {
+fn draw_update_row(p: &Painter, s: &DrawingSession, _ui: &Ui, y: f32, h: f32, w: f32) {
     let _ = h;
     let t = Ts::new(12.0, W_NORMAL, 0.0);
-    p.text(s, 28.0, y + 9.75, "软件更新", &t, pal().text2);
+    p.text(s, 12.0, y + 9.75, "软件更新", &t, pal().text2);
     let t2 = Ts::new(11.5, W_NORMAL, 0.0);
-    p.text_right(s, 344.0, y + 10.05, "由 Microsoft Store 自动更新", &t2, pal().text2);
+    p.text_right(s, w - 12.0, y + 10.05, "由 Microsoft Store 自动更新", &t2, pal().text2);
 }
 
 /// 关于页底部的「项目主页」卡片；整卡可点击，跳转仓库，赞助二维码只展示在仓库 README 中。
-fn draw_repo_card(p: &Painter, s: &DrawingSession, ui: &Ui) {
-    let x = 16.0f32;
-    let y = 502.0f32;
-    let w = 340.0f32;
+fn draw_repo_card(p: &Painter, s: &DrawingSession, ui: &Ui, y: f32, w: f32) {
     let h = 154.0f32;
-    ui.add_hot(Hot::RepoLink, x, y, w, h);
+    ui.add_hot(Hot::RepoLink, 0.0, y, w, h);
     let hv = ui.ham(Hot::RepoLink);
 
     let bg = mix(pal().surface, pal().surface_hover, hv);
     let border = mix(pal().line(0.06), pal().accent_text, hv * 0.7);
-    p.fill_rrect(s, x, y, w, h, 10.0, bg);
-    p.inset_border(s, x, y, w, h, 10.0, border, 1.0);
+    p.fill_rrect(s, 0.0, y, w, h, 10.0, bg);
+    p.inset_border(s, 0.0, y, w, h, 10.0, border, 1.0);
 
     let t_title = Ts::new(13.0, W_SEMI, 0.0).ls(0.3);
-    p.text(s, 28.0, 518.0, "项目主页", &t_title, pal().text);
+    p.text(s, 12.0, y + 16.0, "项目主页", &t_title, pal().text);
 
     let t_sub = Ts::new(11.5, W_NORMAL, 18.0);
-    p.text(s, 28.0, 549.0, "知时日历已开源在 GitHub", &t_sub, pal().text2);
-    p.text(s, 28.0, 567.0, "欢迎 Star、反馈问题；仓库内有赞助二维码", &t_sub, pal().text2);
+    p.text(s, 12.0, y + 47.0, "知时日历已开源在 GitHub", &t_sub, pal().text2);
+    p.text(s, 12.0, y + 65.0, "欢迎 Star、反馈问题；仓库内有赞助二维码", &t_sub, pal().text2);
 
     let t_note = Ts::new(10.5, W_NORMAL, 0.0);
-    p.text(s, 28.0, 612.0, "纯自愿 · 不影响任何功能 · 使用默认浏览器打开", &t_note, pal().text3);
+    p.text(s, 12.0, y + 110.0, "纯自愿 · 不影响任何功能 · 使用默认浏览器打开", &t_note, pal().text3);
 
     // 右上角胶囊按钮「打开 GitHub ↗」：hover 时由浅蓝底蓝字过渡为强调色底白字
     let (pw, ph) = (92.0f32, 28.0f32);
-    let px = x + w - 12.0 - pw;
+    let px = w - 12.0 - pw;
     let py = y + 10.0;
     let pill_bg = mix(pal().accent_soft, pal().accent, hv);
     let pill_fg = mix(pal().accent_text, WHITE, hv);

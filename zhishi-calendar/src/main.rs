@@ -105,6 +105,7 @@ const WM_CHAR: u32 = 0x0102;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const SWP_NOSIZE: u32 = 0x0001;
@@ -428,8 +429,18 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
     if let Ok(t) = std::env::var("ZHISHI_THEME") {
         ui.theme = theme::theme_index(&t);
     }
-    if std::env::var("ZHISHI_LAYOUT").as_deref() == Ok("landscape") {
-        ui.landscape = true;
+    if let Ok(v) = std::env::var("ZHISHI_LAYOUT") {
+        match v.as_str() {
+            "landscape" => {
+                ui.landscape = true;
+                ui.layout = 2;
+            }
+            "portrait" => {
+                ui.landscape = false;
+                ui.layout = 1;
+            }
+            _ => {}
+        }
     }
     // 静态截图：跳过所有入场动画
     ui.pop = zhishi_calendar::anim::OneShot::done();
@@ -477,7 +488,7 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
     }
 
     match state.as_str() {
-        "settings" | "settings_city" | "settings_sug" | "about" => {
+        "settings" | "settings_city" | "settings_sug" | "about" | "settings_help" => {
             use zhishi_calendar::ui_settings::{Settings, StTab, WxMode};
             let mut st = Settings::new(WxMode::Auto, "北京");
             st.geo_failed = true;
@@ -500,7 +511,13 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
                 }
                 _ => {}
             }
+            if let Ok(v) = std::env::var("ZHISHI_SCROLL") {
+                st.scroll = v.parse::<f32>().unwrap_or(0.0);
+            }
             ui.settings = Some(st);
+            if state == "settings_help" {
+                ui.hover = Some(zhishi_calendar::interact::Hot::Help);
+            }
         }
         "pick_y" | "pick_m" => {
             use zhishi_calendar::ui::{Picker, PickerKind};
@@ -626,6 +643,15 @@ impl App {
         self.ui.now = self.now();
     }
 
+    /// 指定布局偏好（0=自动 1=竖版 2=左右）下实际是否使用左右布局。
+    fn landscape_for(&self, layout: u8) -> bool {
+        match layout {
+            1 => false,
+            2 => true,
+            _ => work_area_h_logical(self.scale) < H as f32 + 24.0,
+        }
+    }
+
     fn cursor(&self) -> *mut c_void {
         unsafe {
             if self.dragging {
@@ -653,6 +679,8 @@ impl App {
                     | Hot::SgItem(_)
                     | Hot::AutoStart
                     | Hot::Theme(_)
+                    | Hot::Layout(_)
+                    | Hot::Help
                     | Hot::RepoLink
                     | Hot::UpdateAction
                     | Hot::WxwLoc
@@ -1012,6 +1040,21 @@ impl App {
                     self.cfg.theme = theme::theme_pref(i).to_string();
                     store::save(&self.cfg);
                     theme::apply_pref(&self.cfg.theme);
+                }
+                Act::SetLayout(i) => {
+                    self.cfg.layout = store::layout_pref(i).to_string();
+                    store::save(&self.cfg);
+                    self.ui.layout = i;
+                    // 立即生效：按新布局重算横/竖版并重置设置滚动
+                    let land = self.landscape_for(i);
+                    if self.ui.landscape != land {
+                        self.ui.landscape = land;
+                        self.ui.pointer_leave();
+                    }
+                    if let Some(st) = &mut self.ui.settings {
+                        st.scroll = 0.0;
+                    }
+                    wake_ui();
                 }
                 Act::UpdateAction => {
                     if matches!(self.ui.update, UpdateUi::Ready { .. }) && self.update_zip.is_some() {
@@ -1547,6 +1590,16 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
             a.flush_acts();
             Some(0)
         }
+        WM_MOUSEWHEEL => {
+            let mut a = app.borrow_mut();
+            a.sync_now();
+            let delta = (((wparam >> 16) & 0xffff) as i16) as f32;
+            if a.ui.settings_wheel(delta) {
+                a.flush_acts();
+                wake_ui();
+            }
+            Some(0)
+        }
         WM_SETCURSOR => {
             if (lparam & 0xffff) == 1 {
                 let mut a = app.borrow_mut();
@@ -1639,9 +1692,14 @@ fn run() -> windows_canvas::Result<()> {
     // 节假日：先应用本地缓存（如有），缺失或未覆盖下一年时再后台拉取一次
     let need_holiday = holiday::init(today.y);
     let mut ui = Ui::new(today, hms);
-    // 屏幕可用高度不足时默认使用左右布局（设置页打开时临时切回竖版）
-    ui.landscape = work_area_h_logical(sys_scale) < H as f32 + 24.0;
     let mut cfg = store::load();
+    // 布局：自动=屏幕可用高度不足时使用左右布局；竖版 / 左右 按用户偏好
+    ui.layout = store::layout_index(&cfg.layout);
+    ui.landscape = match ui.layout {
+        1 => false,
+        2 => true,
+        _ => work_area_h_logical(sys_scale) < H as f32 + 24.0,
+    };
     let mock_mode = std::env::var("ZHISHI_MOCK").is_ok();
     // 开机启动：默认开启，可在设置中关闭
     if cfg.auto_start.is_none() {
@@ -1862,11 +1920,10 @@ fn run() -> windows_canvas::Result<()> {
         }
 
         let now = app_draw.borrow().now();
-        // 布局选择：可用高度不足时用左右布局；设置页等竖版页面打开时用竖版（天气弹窗在左右布局中居中显示）
+        // 布局选择：自动=可用高度不足时左右；竖版/左右=按用户偏好（不再因打开设置页切回竖版）
         {
             let mut a = app_draw.borrow_mut();
-            let short = work_area_h_logical(a.scale) < H as f32 + 24.0;
-            let land = short && a.ui.settings.is_none();
+            let land = a.landscape_for(a.ui.layout);
             if a.ui.landscape != land {
                 a.ui.landscape = land;
                 a.ui.pointer_leave();

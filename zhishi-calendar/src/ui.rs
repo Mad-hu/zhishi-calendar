@@ -120,8 +120,12 @@ pub struct Ui {
     pub update: UpdateUi,
     /// 外观偏好：0=跟随系统 1=浅色 2=深色
     pub theme: u8,
+    /// 布局偏好：0=自动 1=竖版 2=左右
+    pub layout: u8,
     /// 高度不足时的左右布局
     pub landscape: bool,
+    /// 设置页内容可滚动的最大距离（绘制时更新，供滚轮事件限制范围）
+    pub settings_max_scroll: std::cell::Cell<f32>,
     /// 分区域绘制时的命中区偏移（与图形平移保持一致）
     pub hot_off: std::cell::Cell<(f32, f32)>,
     pub(crate) search_due: Option<f64>,
@@ -170,7 +174,9 @@ impl Ui {
             auto_start: true,
             update: UpdateUi::Idle,
             theme: 0,
+            layout: 0,
             landscape: false,
+            settings_max_scroll: std::cell::Cell::new(0.0),
             hot_off: std::cell::Cell::new((0.0, 0.0)),
             search_due: None,
             search_q: String::new(),

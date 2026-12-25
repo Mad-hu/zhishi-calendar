@@ -15,7 +15,7 @@ A lightweight Windows desktop calendar utility: it takes over the taskbar clock 
 - **Almanac (黄历)**: suitable / avoid activities, day officer, clash, Nayin, fetal spirit, constellation, Pengzu taboos, etc.
 - **Weather**: current conditions plus hourly / 7-day forecast; automatic IP-based location or city search; hover the weather area to expand a detail card. Powered by Open-Meteo with wttr.in as fallback, no API key. The last successful result is cached locally so offline use shows the cached data marked as stale.
 - **Dark mode**: Appearance option 「自动 / 浅色 / 深色」 (Auto / Light / Dark); Auto follows the Windows light/dark setting in real time.
-- **Adaptive layout**: when the available screen height is too small (e.g. 1366×768 at 125% scaling), the panel switches to a two-column layout — time & almanac on the left, full calendar on the right.
+- **Layout**: choose Auto / Portrait / Landscape in Settings (applied immediately). In Auto mode, a small available screen height (e.g. 1366×768 at 125% scaling) switches to a two-column layout — time & almanac on the left, full calendar on the right. In Landscape mode the Settings page keeps the wide width and lays out its content in two columns, scrollable when needed.
 - **Auto update**: checks for a newer release in the background after launch, downloads and verifies it (SHA-256); when ready, **Settings → About → Software Update** shows an "Update now" button that hands over to a small updater helper which replaces files after the app exits and restarts it — never silently replacing the running binary.
 - **Settings & autostart**: start with Windows (on by default, can be disabled); single instance, stays in the tray, starts silently.
 
@@ -57,6 +57,8 @@ Notes:
 | `T` | Jump to today |
 | `Esc` | Close dialog / settings / picker |
 | Settings → General → Appearance | Auto (follow system) / Light / Dark |
+| Settings → General → Layout | Auto / Portrait / Landscape (applied and saved immediately) |
+| "?" next to Weather location | Hover to read the weather source & geolocation note |
 | Settings → About → Software Update | Update status; "Update now" when a new version is ready |
 
 ## Data Sources & Privacy
@@ -70,7 +72,7 @@ Notes:
 | Statutory holidays | General Office of the State Council notices (2026 / 2027) | Built-in fallback; fetched once from `data/holidays.json` in this repo when the local cache is missing or does not cover next year, then stored locally and not re-fetched |
 | Software update | GitHub Releases (`Mad-hu/zhishi-calendar`) | One check after launch; downloaded package is verified with SHA-256 |
 
-- Config lives in `%APPDATA%\ZhishiCalendar\config.json` (weather mode, city, autostart, appearance).
+- Config lives in `%APPDATA%\ZhishiCalendar\config.json` (weather mode, city, autostart, appearance, layout).
 - Cache and downloads live in `%LOCALAPPDATA%\ZhishiCalendar\`: `wx\` (weather cache), `holidays.json` (holiday cache), `update\` (update package & helper).
 - No ads, no analytics SDK, no tracking, no account system; no network requests other than weather / city search / holidays / update check.
 - "Start with Windows" uses the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key and can be disabled in Settings.
@@ -132,7 +134,7 @@ docs/              README screenshots and sponsor QR codes
 | `ZHISHI_NOW="2026-12-25 09:30:00"` | Freeze the current time (for off-screen capture) |
 | `ZHISHI_STATE=ok\|hover\|wxw\|settings\|about\|...` | UI state for `ZHISHI_CAPTURE` |
 | `ZHISHI_THEME=light\|dark` | Theme used for capture |
-| `ZHISHI_LAYOUT=landscape` | Two-column layout for capture |
+| `ZHISHI_LAYOUT=landscape\|portrait` | Landscape / portrait layout for capture |
 | `ZHISHI_UPDATE=checking\|uptodate\|downloading\|ready\|failed` | Update state for capture |
 | `ZHISHI_CAPTURE=out.bmp` | Render a single frame off-screen and exit |
 | `ZHISHI_SCALE=2` | Capture scale factor (1–4) |

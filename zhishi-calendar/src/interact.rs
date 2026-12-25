@@ -5,7 +5,7 @@ use windows_canvas::Rect;
 use crate::anim::{ease, OneShot};
 use crate::calendar::Date;
 use crate::ui::{Picker, PickerKind, Ui, WxModal, WxView};
-use crate::ui_settings::{Settings, StTab, WxMode, QUICK_CITIES};
+use crate::ui_settings::{Settings, StTab, WxMode};
 use crate::ui_wx::WxTab;
 
 /// 可交互 / 可悬停区域标识。
@@ -47,6 +47,10 @@ pub enum Hot {
     UpdateAction,
     /// 外观选择（0=跟随系统 1=浅色 2=深色）
     Theme(u8),
+    /// 布局选择（0=自动 1=竖版 2=左右）
+    Layout(u8),
+    /// 「天气位置」旁问号：悬停显示说明气泡
+    Help,
 }
 
 /// 需要宿主（窗口 / 网络 / 持久化）处理的动作。
@@ -73,6 +77,8 @@ pub enum Act {
     UpdateAction,
     /// 切换外观（0=跟随系统 1=浅色 2=深色）
     SetTheme(u8),
+    /// 切换布局（0=自动 1=竖版 2=左右）
+    SetLayout(u8),
 }
 
 impl Ui {
@@ -226,7 +232,7 @@ impl Ui {
     fn click(&mut self, h: Hot) {
         // 1) 具体控件行为
         match h {
-            Hot::Titlebar | Hot::WxCard | Hot::WxwDialog | Hot::PickerBg | Hot::SettingsBg | Hot::SgBox => {}
+            Hot::Titlebar | Hot::WxCard | Hot::WxwDialog | Hot::PickerBg | Hot::SettingsBg | Hot::SgBox | Hot::Help => {}
             Hot::SettingsBtn => self.open_settings(),
             Hot::CloseBtn => self.acts.push(Act::CloseWindow),
             Hot::WxTrigger => {
@@ -295,7 +301,10 @@ impl Ui {
             Hot::StBack => self.close_settings(),
             Hot::StTab(t) => {
                 if let Some(st) = &mut self.settings {
-                    st.tab = t;
+                    if st.tab != t {
+                        st.tab = t;
+                        st.scroll = 0.0;
+                    }
                 }
             }
             Hot::Opt(mode) => self.click_mode(mode),
@@ -316,6 +325,12 @@ impl Ui {
                 if self.theme != i {
                     self.theme = i;
                     self.acts.push(Act::SetTheme(i));
+                }
+            }
+            Hot::Layout(i) => {
+                if self.layout != i {
+                    self.layout = i;
+                    self.acts.push(Act::SetLayout(i));
                 }
             }
         }
@@ -356,6 +371,7 @@ impl Ui {
         st.mode = mode;
         st.suggest = None;
         st.focus = false;
+        st.scroll = 0.0;
         self.wx_mode = mode;
         match mode {
             WxMode::Auto => self.acts.push(Act::Locate),
@@ -405,19 +421,29 @@ impl Ui {
 
     pub fn open_settings(&mut self) {
         self.close_picker();
-        self.settings = Some(Settings {
-            tab: StTab::General,
-            mode: self.wx_mode,
-            city_name: self.city_name.clone(),
-            geo_failed: self.geo_failed,
-            query: String::new(),
-            suggest: None,
-            focus: false,
-            chips: QUICK_CITIES.to_vec(),
-            auto_start: self.auto_start,
-        });
+        self.settings = Some(Settings::new(self.wx_mode, &self.city_name));
+        if let Some(st) = &mut self.settings {
+            st.geo_failed = self.geo_failed;
+            st.auto_start = self.auto_start;
+        }
         self.settings_anim.fire(self.now);
         self.search_due = None;
+    }
+
+    /// 设置页滚轮滚动（delta 为 WM_MOUSEWHEEL 的原始增量，120 = 一格）。
+    /// 接管时同步刷新 hover（滚动后指针下的控件可能已变化）。
+    pub fn settings_wheel(&mut self, delta: f32) -> bool {
+        let max = self.settings_max_scroll.get();
+        let Some(st) = &mut self.settings else { return false };
+        if max <= 0.5 {
+            return true;
+        }
+        let next = (st.scroll - delta * 0.35).clamp(0.0, max);
+        if (next - st.scroll).abs() > 0.01 {
+            st.scroll = next;
+            self.hover = self.hit(self.pointer.0, self.pointer.1);
+        }
+        true
     }
 
     pub fn close_settings(&mut self) {

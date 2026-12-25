@@ -21,6 +21,9 @@ pub struct SavedConfig {
     /// 外观："system"（默认，跟随系统）| "light" | "dark"
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// 布局："auto"（默认，可用高度不足时切左右）| "portrait" | "landscape"
+    #[serde(default = "default_layout")]
+    pub layout: String,
 }
 
 fn default_mode() -> String {
@@ -31,6 +34,28 @@ fn default_theme() -> String {
     "system".into()
 }
 
+fn default_layout() -> String {
+    "auto".into()
+}
+
+/// 布局偏好（0=自动，1=竖版，2=左右）→ 配置字符串。
+pub fn layout_pref(i: u8) -> &'static str {
+    match i {
+        1 => "portrait",
+        2 => "landscape",
+        _ => "auto",
+    }
+}
+
+/// 配置字符串 → 布局偏好索引。
+pub fn layout_index(pref: &str) -> u8 {
+    match pref {
+        "portrait" => 1,
+        "landscape" => 2,
+        _ => 0,
+    }
+}
+
 impl Default for SavedConfig {
     fn default() -> Self {
         Self {
@@ -38,6 +63,7 @@ impl Default for SavedConfig {
             city: None,
             auto_start: None,
             theme: default_theme(),
+            layout: default_layout(),
         }
     }
 }
