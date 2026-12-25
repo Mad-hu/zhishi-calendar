@@ -52,6 +52,8 @@ static CLOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static LL_LEFT: AtomicU32 = AtomicU32::new(0);
 static LL_RIGHT: AtomicU32 = AtomicU32::new(0);
 static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// 右键菜单正打开（TrackPopupMenu 嵌套消息循环期间）：低级鼠标钩子一律放行，避免吞掉菜单内点击
+static MENU_OPEN: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 struct MsllHookStruct {
@@ -165,6 +167,8 @@ unsafe extern "system" {
         flags: u32,
     ) -> i32;
     fn GetCursorPos(pt: *mut Point) -> i32;
+    fn WindowFromPoint(pt: Point) -> *mut c_void;
+    fn GetCurrentProcessId() -> u32;
     fn GetWindowRect(hwnd: *mut c_void, rect: *mut WinRect) -> i32;
     fn SetCapture(hwnd: *mut c_void) -> *mut c_void;
     fn ReleaseCapture() -> i32;
@@ -1243,6 +1247,24 @@ unsafe extern "system" fn ll_mouse_proc(ncode: i32, wparam: usize, lparam: isize
         );
         if r > l && b > t {
             let inside = info.pt.x >= l && info.pt.x < r && info.pt.y >= t && info.pt.y < b;
+            if inside {
+                // 菜单打开期间，或光标下的窗口是本程序自己的窗口（右键菜单 / 面板 / 按钮）时放行：
+                // 否则菜单或面板落在时钟热区内时点击会被钩子吞掉，表现为「点不动」。
+                let mut pass = MENU_OPEN.load(Ordering::Relaxed) != 0;
+                if !pass {
+                    let under = WindowFromPoint(info.pt);
+                    if !under.is_null() {
+                        let mut pid: u32 = 0;
+                        GetWindowThreadProcessId(under, &mut pid);
+                        pass = pid == GetCurrentProcessId();
+                    }
+                }
+                if pass {
+                    LL_LEFT.store(0, Ordering::Relaxed);
+                    LL_RIGHT.store(0, Ordering::Relaxed);
+                    return CallNextHookEx(0, ncode, wparam, lparam);
+                }
+            }
             let app = APP_HWND.load(Ordering::Relaxed) as *mut c_void;
             match wparam as u32 {
                 // 0x0201 WM_LBUTTONDOWN / 0x0203 WM_LBUTTONDBLCLK
@@ -1294,6 +1316,10 @@ fn lp_xy(lparam: isize) -> (i32, i32) {
 
 /// 托盘图标 / 任务栏时钟右键菜单：显示日历、设置、退出。
 fn show_app_menu(app: &Rc<RefCell<App>>, hwnd: *mut c_void) {
+    // 菜单已打开时忽略重复请求（例如双击右键 / 嵌套消息循环里再次收到菜单消息）
+    if MENU_OPEN.swap(1, Ordering::Relaxed) != 0 {
+        return;
+    }
     unsafe {
         let menu = CreatePopupMenu();
         let w1 = wide16("显示日历");
@@ -1324,6 +1350,7 @@ fn show_app_menu(app: &Rc<RefCell<App>>, hwnd: *mut c_void) {
             std::ptr::null(),
         );
         DestroyMenu(menu);
+        MENU_OPEN.store(0, Ordering::Relaxed);
         PostMessageW(hwnd, WM_NULL, 0, 0);
         if let Ok(mut a) = app.try_borrow_mut() {
             match cmd {
@@ -1362,6 +1389,9 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
         return Some(0);
     }
     if msg == TOGGLE_MSG {
+        if MENU_OPEN.load(Ordering::Relaxed) != 0 {
+            return Some(0);
+        }
         if let Ok(mut a) = app.try_borrow_mut() {
             // 双击/钩子与 DLL 双通道去重：300ms 内只切换一次
             if a.last_toggle.map_or(false, |t| t.elapsed().as_millis() < 300) {

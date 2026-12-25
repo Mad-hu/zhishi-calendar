@@ -2,6 +2,12 @@
 
 本文件记录知时日历各版本的主要变更。
 
+## [1.1.4] - 2026-12-25
+
+### 修复
+
+- **右键菜单落在任务栏内时点击无反应**：低级鼠标钩子会拦截任务栏时钟热区内的所有点击并吞掉事件；若右键菜单（或面板等本程序窗口）正好覆盖在热区上，点击就传不到菜单，表现为「菜单在任务栏里的部分点不动，露在任务栏外的部分能点」。现在菜单打开期间、以及光标下是本程序自己的窗口时，钩子一律放行（并清理按下状态），同时避免重复弹出嵌套菜单。
+
 ## [1.1.3] - 2026-12-25
 
 ### 修复
@@ -55,3 +61,4 @@
 [1.1.1]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.1
 [1.1.2]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.2
 [1.1.3]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.3
+[1.1.4]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.4
