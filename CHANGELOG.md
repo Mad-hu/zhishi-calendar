@@ -2,6 +2,12 @@
 
 本文件记录知时日历各版本的主要变更。
 
+## [1.1.2] - 2026-12-25
+
+### 修复
+
+- **退出 / 还原时钟时避免 explorer 崩溃**：还原任务栏时钟改为带校验的重试流程（每次 3s 超时、最多 4 轮），确认时钟窗口上的接管属性已清除后才卸载钩子、让时钟 DLL 从 explorer 卸载；不再在原窗口过程里同步触发重绘。此前若 explorer 线程短暂繁忙、单次还原消息超时，DLL 卸载后窗口过程指针会悬空，explorer 下次绘制时钟可能直接崩溃重启。
+
 ## [1.1.1] - 2026-12-25
 
 ### 修复
@@ -41,3 +47,4 @@
 [1.1.0]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.0.0
 [1.1.1]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.1
+[1.1.2]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.2

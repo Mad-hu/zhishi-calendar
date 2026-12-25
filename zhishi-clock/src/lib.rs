@@ -143,6 +143,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
     fn GetLastError() -> u32;
+    fn Sleep(ms: u32);
 }
 
 #[repr(C)]
@@ -261,17 +262,35 @@ pub extern "system" fn zhishi_clock_uninstall(hk: isize) {
 }
 
 /// 通知任务栏时钟窗口还原为系统原生样式（同步等待处理完成，确保之后卸载钩子安全）。
+///
+/// 必须先确认时钟窗口上的接管属性已被清掉才能返回：只要还有一个窗口仍是我们的子类化窗口过程，
+/// 主程序随后 `UnhookWindowsHookEx` 会让本 DLL 从 explorer 卸载，窗口过程指针就悬空了，
+/// explorer 下次绘制时钟时会触发 CFG 快速失败（0xc0000409）崩溃。
+/// 因此这里带重试与校验：explorer 线程偶尔繁忙导致单次 3s 超时时，继续等待并重试几轮。
 #[no_mangle]
 pub extern "system" fn zhishi_clock_detach() {
     unsafe {
-        let mut cs = Clocks {
-            arr: [std::ptr::null_mut(); 8],
-            n: 0,
-        };
-        EnumWindows(enum_tray as usize, &mut cs as *mut Clocks as isize);
-        for i in 0..cs.n {
-            let mut out: usize = 0;
-            SendMessageTimeoutW(cs.arr[i], DETACH_MSG_ID, 0, 0, 0x0002, 1000, &mut out);
+        for attempt in 0..4 {
+            let mut cs = Clocks {
+                arr: [std::ptr::null_mut(); 8],
+                n: 0,
+            };
+            EnumWindows(enum_tray as usize, &mut cs as *mut Clocks as isize);
+            let mut pending = false;
+            for i in 0..cs.n {
+                let hwnd = cs.arr[i];
+                let mut out: usize = 0;
+                SendMessageTimeoutW(hwnd, DETACH_MSG_ID, 0, 0, 0x0002, 3000, &mut out);
+                if !GetPropW(hwnd, PROP_ON.as_ptr()).is_null() {
+                    pending = true;
+                }
+            }
+            if !pending {
+                return;
+            }
+            if attempt < 3 {
+                Sleep(120);
+            }
         }
     }
 }
@@ -415,9 +434,8 @@ unsafe fn detach_clock(hwnd: Hwnd) {
     RemovePropW(hwnd, PROP_ON.as_ptr());
     LAST_KEY.store(0, Ordering::Relaxed);
     LIGHT_STATE.store(2, Ordering::Relaxed);
-    // 让时钟恢复系统绘制
+    // 让时钟恢复系统绘制（只在返回后由消息循环异步重绘，避免在原窗口过程帧内同步重入绘制）
     InvalidateRect(hwnd, std::ptr::null(), 1);
-    UpdateWindow(hwnd);
 }
 
 // ---------------------------------------------------------------------------

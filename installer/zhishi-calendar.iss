@@ -1,6 +1,6 @@
 ; 知时日历 Inno Setup 安装脚本（兼容 Inno Setup 6.5+ / 7）
 ; 由 tools/package.py 调用：
-;   ISCC.exe /DAppVersion=1.1.1 /DStageDir=... /DOutDir=... installer\zhishi-calendar.iss
+;   ISCC.exe /DAppVersion=1.1.2 /DStageDir=... /DOutDir=... installer\zhishi-calendar.iss
 
 #ifndef AppVersion
   #define AppVersion "1.1.0"
