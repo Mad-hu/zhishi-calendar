@@ -24,8 +24,12 @@ pub const PANEL_W_LAND: f32 = 744.0;
 const ALMANAC_TOP_LAND: f32 = 140.0;
 /// 左右布局：日历区域顶部 y（日历内部以 128.5 为头部 y，平移后落在该位置）
 const CAL_TOP_LAND: f32 = 40.0;
-/// 左右布局最小高度（容纳 440 高的天气详情弹窗）
+/// 左右布局：天气详情弹窗打开时的最小高度（容纳 440 高的弹窗与 12 边距）
 const PANEL_H_LAND: f32 = 452.0;
+/// 左右布局：6 行月历底部的自然面板高度（不再为弹窗预留整块底部空白）
+const PANEL_H_LAND_CAL: f32 = CAL_TOP_LAND - 128.5 + 186.5 + 6.0 * 42.0 + 5.0 * 2.0 + 12.0;
+/// 左右布局：悬停天气卡（含阴影）展开时的面板高度
+const PANEL_H_LAND_WXC: f32 = 440.0;
 
 pub const WEIGHT_NORMAL: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight(500);
@@ -803,11 +807,26 @@ fn almanac_metrics(p: &Painter, ui: &Ui, top: f32) -> AlmanacMetrics {
 }
 
 /// 当前选中日期的面板总高度（内容超出 668 时向下扩展）。
+/// 左右布局下按主内容自适应，避免底部大片留白；仅天气弹窗 / 悬停卡 / 设置页按需增高。
 pub fn panel_height(p: &Painter, ui: &Ui) -> f32 {
-    let m = almanac_metrics(p, ui, ALMANAC_TOP);
     if ui.landscape {
-        (ALMANAC_TOP_LAND + m.card_h + 12.0).max(PANEL_H_LAND)
+        if let Some(st) = &ui.settings {
+            return ui_settings::panel_height(p, st, ui);
+        }
+        let m = almanac_metrics(p, ui, ALMANAC_TOP);
+        let mut h = (ALMANAC_TOP_LAND + m.card_h + 12.0).max(PANEL_H_LAND_CAL);
+        if ui.wxw.is_some() {
+            h = h.max(PANEL_H_LAND);
+        }
+        if ui.hover_wx
+            || ui.wxc.v > 0.001
+            || matches!(ui.hover, Some(Hot::WxTrigger) | Some(Hot::WxCard))
+        {
+            h = h.max(PANEL_H_LAND_WXC);
+        }
+        h
     } else {
+        let m = almanac_metrics(p, ui, ALMANAC_TOP);
         (ALMANAC_TOP + m.card_h + 12.0).max(PANEL_H)
     }
 }

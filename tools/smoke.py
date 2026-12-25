@@ -45,6 +45,7 @@ CASES = [
     ("settings", None, "常规设置（左右布局，两列）", {"ZHISHI_LAYOUT": "landscape"}),
     ("settings", None, "常规设置（左右布局，深色）", {"ZHISHI_LAYOUT": "landscape", "ZHISHI_THEME": "dark"}),
     ("settings_city", None, "常规设置-指定城市（左右布局）", {"ZHISHI_LAYOUT": "landscape"}),
+    ("settings_sug6", None, "常规设置-城市搜索建议两列（左右布局）", {"ZHISHI_LAYOUT": "landscape"}),
     ("settings_help", None, "常规设置-问号说明气泡", {}),
     ("settings_help", None, "常规设置-问号说明气泡（左右布局）", {"ZHISHI_LAYOUT": "landscape"}),
     ("about", None, "关于页（左右布局）", {"ZHISHI_LAYOUT": "landscape"}),

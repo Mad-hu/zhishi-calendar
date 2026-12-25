@@ -488,7 +488,7 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
     }
 
     match state.as_str() {
-        "settings" | "settings_city" | "settings_sug" | "about" | "settings_help" => {
+        "settings" | "settings_city" | "settings_sug" | "settings_sug6" | "about" | "settings_help" => {
             use zhishi_calendar::ui_settings::{Settings, StTab, WxMode};
             let mut st = Settings::new(WxMode::Auto, "北京");
             st.geo_failed = true;
@@ -505,6 +505,30 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
                     st.query = "上".into();
                     st.focus = true;
                     st.suggest = Some(Vec::new());
+                }
+                "settings_sug6" => {
+                    st.mode = WxMode::City;
+                    st.query = "上".into();
+                    st.focus = true;
+                    let items = [
+                        ("上海", "上海市"),
+                        ("上饶", "江西省"),
+                        ("上虞", "浙江省"),
+                        ("上杭", "福建省"),
+                        ("上栗", "江西省"),
+                        ("上蔡", "河南省"),
+                    ];
+                    st.suggest = Some(
+                        items
+                            .iter()
+                            .map(|(n, sub)| SgItem {
+                                name: (*n).into(),
+                                sub: (*sub).into(),
+                                lat: 0.0,
+                                lon: 0.0,
+                            })
+                            .collect(),
+                    );
                 }
                 "about" => {
                     st.tab = StTab::About;

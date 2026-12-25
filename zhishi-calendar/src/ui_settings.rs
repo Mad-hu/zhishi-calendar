@@ -89,9 +89,19 @@ const CITY_CUR_Y: f32 = 102.0;
 const CITY_SEARCH_Y: f32 = 126.0;
 const CITY_CHIPS_Y: f32 = 168.0;
 const CITY_END: f32 = 191.5;
-/// 卡片（开机自启 / 外观）高度与间距
+/// 卡片（开机自启 / 外观）高度与间距（横版加高一些以填满与主面板一致的高度）
 const CARD_H: f32 = 54.0;
 const CARD_GAP: f32 = 8.0;
+const CARD_H_LAND: f32 = 62.0;
+const CARD_GAP_LAND: f32 = 12.0;
+
+fn card_h(ui: &Ui) -> f32 {
+    if ui.landscape { CARD_H_LAND } else { CARD_H }
+}
+
+fn card_gap(ui: &Ui) -> f32 {
+    if ui.landscape { CARD_GAP_LAND } else { CARD_GAP }
+}
 /// 两列时右列第一张卡片 / 竖版单列「通用」区第一张卡片的 y
 const GEN_CARDS_2COL: f32 = 38.0;
 
@@ -121,15 +131,20 @@ fn layout_desc(ui: &Ui, idx: u8) -> String {
     }
 }
 
+fn layout_pad_top(ui: &Ui) -> f32 {
+    if ui.landscape { 14.0 } else { 10.0 }
+}
+
 fn layout_card_h(p: &Painter, ui: &Ui, col_w: f32) -> f32 {
     let d = layout_desc(ui, ui.layout);
     let t = Ts::new(11.5, W_NORMAL, 16.1);
     let h = wrap_h(p, &d, col_w - 28.0, &t, 16.1);
-    10.0 + 26.0 + 8.0 + h + 10.0
+    let pad = layout_pad_top(ui);
+    pad + 26.0 + 8.0 + h + pad
 }
 
 fn gen_cards_h(p: &Painter, ui: &Ui, col_w: f32) -> f32 {
-    CARD_H * 2.0 + CARD_GAP * 2.0 + layout_card_h(p, ui, col_w)
+    card_h(ui) * 2.0 + card_gap(ui) * 2.0 + layout_card_h(p, ui, col_w)
 }
 
 /// 天气位置区（含城市搜索区）的高度
@@ -146,10 +161,24 @@ fn gen_cards_1col(st: &Settings) -> f32 {
     weather_end_y(st) + 14.0 + LABEL_H + 7.0
 }
 
+/// 横版设置页内容总高度（供窗口自适应高度使用）
+pub fn panel_height(p: &Painter, st: &Settings, ui: &Ui) -> f32 {
+    let pw = ui.panel_w();
+    let col_w = (pw - PAD_X * 2.0 - COL_GAP) / 2.0;
+    let content_h = match st.tab {
+        StTab::General => general_content_h(p, st, ui, col_w),
+        StTab::About => about_content_h(ui),
+    };
+    HDR_H + content_h + PAD_BOTTOM
+}
+
 fn general_content_h(p: &Painter, st: &Settings, ui: &Ui, col_w: f32) -> f32 {
     if ui.landscape {
-        // 横版：左列天气位置，右列通用（两列顶部对齐）
-        let left = weather_end_y(st);
+        // 横版：左列天气位置，右列通用（两列顶部对齐）；指定城市为两列三行建议预留高度
+        let mut left = weather_end_y(st);
+        if st.mode == WxMode::City {
+            left = left.max(CITY_SEARCH_Y + 32.0 + 5.0 + 8.0 + 3.0 * 28.25);
+        }
         let right = GEN_CARDS_2COL + gen_cards_h(p, ui, col_w);
         left.max(right)
     } else {
@@ -443,7 +472,15 @@ fn draw_city_suggest(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, co
     let sy = CITY_SEARCH_Y + 32.0 + 5.0;
     let sw = col_w;
     let item_h = 28.25f32;
-    let sh = 8.0 + if list.is_empty() { 32.0 } else { item_h * list.len() as f32 };
+    // 横版下搜索建议排成两列（最多 6 条 / 3 行），避免面板过度增高或需要滚动
+    let two_col = ui.landscape && !list.is_empty();
+    let visible = if two_col { list.len().min(6) } else { list.len() };
+    let rows = if two_col { visible.div_ceil(2) } else { 0 };
+    let sh = if two_col {
+        8.0 + rows as f32 * item_h
+    } else {
+        8.0 + if list.is_empty() { 32.0 } else { item_h * list.len() as f32 }
+    };
     ui.add_hot(Hot::SgBox, sx, sy, sw, sh);
     p.shadow_rrect(s, sx, sy, sw, sh, 10.0, 14.0, 8.0, pal().pop_shadow());
     p.fill_rrect(s, sx, sy, sw, sh, 10.0, pal().surface);
@@ -459,6 +496,30 @@ fn draw_city_suggest(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, co
             &t_empty,
             pal().text3,
         );
+    } else if two_col {
+        let t_name = Ts::new(12.5, W_SEMI, 0.0);
+        let t_sub = Ts::new(11.0, W_NORMAL, 0.0);
+        let gap = 4.0f32;
+        let cw = (sw - 8.0 - gap) / 2.0;
+        for i in 0..visible {
+            let it = &list[i];
+            let col = i / rows;
+            let row = i % rows;
+            let ix = sx + 4.0 + col as f32 * (cw + gap);
+            let iy = sy + 4.0 + row as f32 * item_h;
+            ui.add_hot(Hot::SgItem(i), ix, iy, cw, item_h);
+            let hv = ui.ham(Hot::SgItem(i));
+            if hv > 0.001 {
+                p.fill_rrect(s, ix, iy, cw, item_h, 6.0, mix(pal().surface, pal().surface_hover, hv));
+            }
+            let ny = iy + 6.0;
+            let nw = p.text(s, ix + 8.0, ny, &it.name, &t_name, pal().text);
+            let sub_x = ix + 8.0 + nw + 6.0;
+            let sub_w = (ix + cw - 6.0) - sub_x;
+            if sub_w > 0.0 && !it.sub.is_empty() {
+                p.text_trim(s, sub_x, ny + 1.0, sub_w, &it.sub, &t_sub, pal().text3);
+            }
+        }
     } else {
         let t_name = Ts::new(12.5, W_SEMI, 0.0);
         let t_sub = Ts::new(11.0, W_NORMAL, 0.0);
@@ -513,21 +574,25 @@ fn draw_general_label(p: &Painter, s: &DrawingSession, y: f32) {
 fn draw_general_cards(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, x0: f32, y0: f32, col_w: f32) {
     let t_opt_t = Ts::new(13.0, W_SEMI, 0.0);
     let t_desc = Ts::new(11.5, W_NORMAL, 0.0);
+    let ch = card_h(ui);
+    let gap = card_gap(ui);
+    // 横版卡片更高，文本块整体下移居中
+    let off = (ch - CARD_H) / 2.0;
 
     // 开机自动启动
     {
         let sy = y0;
-        ui.add_hot(Hot::AutoStart, x0, sy, col_w, CARD_H);
+        ui.add_hot(Hot::AutoStart, x0, sy, col_w, ch);
         let hv = ui.ham(Hot::AutoStart);
-        p.fill_rrect(s, x0, sy, col_w, CARD_H, 10.0, pal().surface);
+        p.fill_rrect(s, x0, sy, col_w, ch, 10.0, pal().surface);
         let border = if hv > 0.001 { mix(pal().line(0.06), pal().accent_text, hv * 0.6) } else { pal().line(0.06) };
-        p.inset_border(s, x0, sy, col_w, CARD_H, 10.0, border, 1.0);
-        p.text(s, x0 + 14.0, sy + 10.5, "开机自动启动", &t_opt_t, pal().text);
-        p.text(s, x0 + 14.0, sy + 30.2, "登录 Windows 后自动在托盘运行", &t_desc, pal().text3);
+        p.inset_border(s, x0, sy, col_w, ch, 10.0, border, 1.0);
+        p.text(s, x0 + 14.0, sy + 10.5 + off, "开机自动启动", &t_opt_t, pal().text);
+        p.text(s, x0 + 14.0, sy + 30.2 + off, "登录 Windows 后自动在托盘运行", &t_desc, pal().text3);
         // 开关轨道与滑块
         let (tw, th) = (40.0f32, 22.0f32);
         let tx = x0 + col_w - 14.0 - tw;
-        let ty = sy + (CARD_H - th) / 2.0;
+        let ty = sy + (ch - th) / 2.0;
         let on = st.auto_start;
         let track = if on { pal().accent } else { pal().toggle_off };
         p.fill_rrect(s, tx, ty, tw, th, 11.0, track);
@@ -537,30 +602,31 @@ fn draw_general_cards(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, x
 
     // 外观：跟随系统 / 浅色 / 深色
     {
-        let ay = y0 + CARD_H + CARD_GAP;
-        p.fill_rrect(s, x0, ay, col_w, CARD_H, 10.0, pal().surface);
-        p.inset_border(s, x0, ay, col_w, CARD_H, 10.0, pal().line(0.06), 1.0);
-        p.text(s, x0 + 14.0, ay + 10.5, "外观", &t_opt_t, pal().text);
+        let ay = y0 + ch + gap;
+        p.fill_rrect(s, x0, ay, col_w, ch, 10.0, pal().surface);
+        p.inset_border(s, x0, ay, col_w, ch, 10.0, pal().line(0.06), 1.0);
+        p.text(s, x0 + 14.0, ay + 10.5 + off, "外观", &t_opt_t, pal().text);
         let t_desc_str = match ui.theme {
             1 => "始终使用浅色外观",
             2 => "始终使用深色外观",
             _ => "自动跟随 Windows 深浅色",
         };
-        p.text(s, x0 + 14.0, ay + 30.2, t_desc_str, &t_desc, pal().text3);
-        draw_seg(p, s, ui, x0 + col_w - 10.0 - seg_total(), ay + (CARD_H - 26.0) / 2.0, ["自动", "浅色", "深色"], ui.theme, |i| Hot::Theme(i));
+        p.text(s, x0 + 14.0, ay + 30.2 + off, t_desc_str, &t_desc, pal().text3);
+        draw_seg(p, s, ui, x0 + col_w - 10.0 - seg_total(), ay + (ch - 26.0) / 2.0, ["自动", "浅色", "深色"], ui.theme, |i| Hot::Theme(i));
     }
 
     // 布局：自动 / 竖版 / 左右（第二行展示当前说明，自动换行）
     {
-        let ly = y0 + (CARD_H + CARD_GAP) * 2.0;
+        let ly = y0 + (ch + gap) * 2.0;
         let lh = layout_card_h(p, ui, col_w);
+        let lp = layout_pad_top(ui);
         p.fill_rrect(s, x0, ly, col_w, lh, 10.0, pal().surface);
         p.inset_border(s, x0, ly, col_w, lh, 10.0, pal().line(0.06), 1.0);
-        p.text(s, x0 + 14.0, ly + 10.0 + (26.0 - p.text_height(&t_opt_t)) / 2.0, "布局", &t_opt_t, pal().text);
-        draw_seg(p, s, ui, x0 + col_w - 10.0 - seg_total(), ly + 10.0, ["自动", "竖版", "左右"], ui.layout, |i| Hot::Layout(i));
+        p.text(s, x0 + 14.0, ly + lp + (26.0 - p.text_height(&t_opt_t)) / 2.0, "布局", &t_opt_t, pal().text);
+        draw_seg(p, s, ui, x0 + col_w - 10.0 - seg_total(), ly + lp, ["自动", "竖版", "左右"], ui.layout, |i| Hot::Layout(i));
         let d = layout_desc(ui, ui.layout);
         let t_ld = Ts::new(11.5, W_NORMAL, 16.1);
-        p.text_wrap(s, x0 + 14.0, ly + 10.0 + 26.0 + 8.0, col_w - 28.0, &d, &t_ld, pal().text3, 16.1);
+        p.text_wrap(s, x0 + 14.0, ly + lp + 26.0 + 8.0, col_w - 28.0, &d, &t_ld, pal().text3, 16.1);
     }
 }
 
