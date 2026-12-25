@@ -1,0 +1,125 @@
+# 知时日历
+
+一款轻量的 Windows 桌面日历小工具：接管任务栏时钟，点击右下角时间即可弹出月历、农历节气、法定节假日、黄历与实时天气。
+
+**Windows 10 / 11 x64 · Rust · 无广告 · 无账号 · 无统计 · MIT 开源**
+
+<p align="center">
+  <img src="docs/screenshots/main.png" width="360" alt="知时日历主面板">
+</p>
+
+## 功能
+
+- **任务栏时钟接管**：点击右下角时间弹出 / 收起日历面板；右键弹出「显示日历 / 设置… / 退出」菜单。Windows 10 下接管任务栏时钟显示（两行：时间 + 星期 / 日期），深浅色任务栏自动适配；Windows 11 下保留系统原生时钟外观，仅接管点击行为。退出后任务栏时钟恢复原样。
+- **月历**：公历 / 农历对照、二十四节气、法定节假日「休 / 班」角标（跨月日期同样显示）、年月快速选择。
+- **黄历**：宜忌、值神、冲煞、纳音、胎神、星宿、彭祖百忌等。
+- **天气**：实况 + 逐时 / 7 天预报；支持自动定位或指定城市搜索，鼠标悬停天气卡展开详情。数据来自 Open-Meteo，无需 API Key。
+- **设置与自启**：开机自动启动（默认开启，可在设置中关闭）；单实例常驻托盘，静默启动不弹窗。
+
+## 预览
+
+| 天气悬停卡 | 天气详情 | 关于 / 项目主页 |
+| :-: | :-: | :-: |
+| <img src="docs/screenshots/weather-hover.png" width="250"> | <img src="docs/screenshots/weather-detail.png" width="310"> | <img src="docs/screenshots/about.png" width="250"> |
+
+## 下载安装
+
+1. 前往 [Releases](https://github.com/Mad-hu/zhishi-calendar/releases) 下载最新版 `ZhishiCalendar.zip` 并解压；
+2. 保持 `zhishi-calendar.exe` 与 `zhishi_clock.dll` 在同一目录，双击运行；
+3. 程序默认静默启动（常驻系统托盘），点击任务栏右下角时间或托盘图标即可打开面板；
+4. 首次运行默认开启「开机自动启动」，可在 **设置 → 常规设置** 中关闭；
+5. 退出：右键任务栏时间或托盘图标 → **退出**（会恢复任务栏时钟并卸载钩子）。
+
+> 目前仅在 Windows 10 与 Windows 11 23H2 上实测通过；其他版本如遇问题欢迎提 Issue。
+>
+> 程序暂未进行代码签名，从 GitHub 下载的 exe 首次运行可能触发 SmartScreen 提示，选择「更多信息 → 仍要运行」即可。
+
+## 使用说明
+
+| 操作 | 说明 |
+| --- | --- |
+| 左键任务栏时间 / 托盘图标 | 弹出或收起日历面板 |
+| 右键任务栏时间 / 托盘图标 | 显示日历 / 设置… / 退出 |
+| 点击面板外部 | 自动收起面板 |
+| 鼠标悬停天气区域 | 展开天气卡片；点击「查看详情」打开天气弹窗 |
+| `←` / `→` | 切换月份 |
+| `↑` / `↓` | 按周切换选中日期 |
+| `T` | 回到今天 |
+| `Esc` | 关闭弹窗 / 设置 / 选择器 |
+
+## 数据来源与隐私
+
+| 数据 | 来源 | 说明 |
+| --- | --- | --- |
+| 天气实况与预报 | [Open-Meteo](https://open-meteo.com/) | 仅发送城市经纬度，无账号、无 API Key |
+| 城市搜索 | Open-Meteo Geocoding API | 仅发送输入的关键字 |
+| 自动定位 | [ipwho.is](https://ipwho.is/)（备用 [myip.ipip.net](https://myip.ipip.net/)） | 通过 IP 归属地估算城市，不读取系统定位权限，不保存位置 |
+| 农历 / 节气 / 黄历 | [tyme4rs](https://crates.io/crates/tyme4rs) 1.5 | 本地计算；已与 lunar-javascript 1.7.9 在 2025–2027 年逐日逐字段比对一致 |
+| 法定节假日 | 国务院办公厅 2026 / 2027 年放假安排 | 内置在程序中，不联网 |
+
+- 所有配置仅保存在本机 `%APPDATA%\ZhishiCalendar\config.json`（天气模式、城市、开机自启偏好）。
+- 不含广告、统计 SDK、埋点或账号系统；除获取天气与城市搜索外不发起任何网络请求。
+- 「开机自动启动」通过当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 实现，可随时在设置中关闭。
+
+## 从源码构建
+
+环境要求：Rust 1.100+（MSVC 工具链，edition 2024）以及 Visual Studio Build Tools（C++ 生成工具）。项目已通过 `.cargo/config.toml` 启用静态 CRT，产物不依赖 VC++ 运行库。
+
+```powershell
+# 1. 构建任务栏时钟模块（生成 zhishi_clock.dll）
+cd zhishi-clock
+cargo build --release
+
+# 2. 构建主程序（生成 zhishi-calendar.exe）
+cd ..\zhishi-calendar
+cargo build --release
+
+# 3. 把两个产物放到同一目录后运行
+```
+
+产物位于 `zhishi-clock\target\release\zhishi_clock.dll` 与 `zhishi-calendar\target\release\zhishi-calendar.exe`。
+
+### 目录结构
+
+```
+zhishi-calendar/   主程序：windows-rs 自绘界面、日历数据、天气、托盘与交互
+zhishi-clock/      任务栏时钟注入 DLL（SetWindowsHookEx + 子类化时钟窗口）
+tools/             图标生成与收款码处理脚本
+docs/              README 截图与赞助二维码
+```
+
+### 调试环境变量
+
+| 变量 | 作用 |
+| --- | --- |
+| `ZHISHI_SHOW=1` | 启动后立即显示面板（默认静默） |
+| `ZHISHI_MOCK=1` | 使用固定天气数据，便于离线调试 |
+| `ZHISHI_NOW="2026-12-25 09:30:00"` | 固定当前时间（用于离屏截图） |
+| `ZHISHI_STATE=ok\|hover\|wxw\|settings\|about\|...` | 配合 `ZHISHI_CAPTURE` 指定离屏渲染状态 |
+| `ZHISHI_CAPTURE=out.bmp` | 离屏渲染单帧到 BMP 后退出（不启动时钟线程） |
+| `ZHISHI_SCALE=2` | 截图缩放倍率（1–4） |
+| `ZHISHI_CLOCK_DLL=path.dll` | 指定时钟 DLL 路径 |
+
+## 赞助支持
+
+如果觉得好用，欢迎扫码请作者喝杯咖啡。**纯自愿，不影响任何功能，也不提供任何额外权益**；收款码只展示在本仓库，应用内「关于 → 项目主页」按钮只负责跳转到本仓库。
+
+| 微信 | 支付宝 |
+| :-: | :-: |
+| <img src="docs/sponsor_wechat.png" width="220" alt="微信收款码"> | <img src="docs/sponsor_alipay.png" width="220" alt="支付宝收款码"> |
+| 微信收款码 | 支付宝收款码 |
+
+> 收款码仅用于个人自愿赞赏；请以本仓库页面展示的二维码为准。
+
+## 已知限制
+
+- 仅支持 Windows 10 / 11 x64；在 Windows 11 上仅接管点击行为，不改变时钟外观；Windows XP / 7 / 8 等旧系统不支持。
+- 法定节假日表需随国务院办公厅通知更新；未覆盖的年份按周末规则显示。
+- 自动定位基于 IP 归属地，可能与实际位置存在偏差，可在设置中手动指定城市。
+- 天气数据来自第三方免费接口，网络异常或无网络时显示加载失败并支持手动重试。
+
+## 开源协议
+
+[MIT](LICENSE) © 2026 Mad-hu
+
+界面与图标为本项目原创；第三方依赖的许可证见各 crate 仓库。

@@ -1,0 +1,677 @@
+//! 任务栏时钟接管（注入 explorer.exe 的子类化模块，仅本地使用）。
+//!
+//! 由主程序 `LoadLibrary` 后调用 `zhishi_clock_install()` 注入任务栏线程：
+//! 子类化 `TrayClockWClass` 窗口，拦截绘制为两行（时间+星期 / 日期），
+//! 并拦截左键单击，通知知时日历主窗口弹出/收起面板。
+
+#![allow(non_snake_case, unused)]
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicU32, Ordering};
+use std::sync::LazyLock;
+
+type Hwnd = *mut c_void;
+type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
+type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemTime {
+    year: u16,
+    month: u16,
+    dow: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    ms: u16,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: Hwnd,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn CallNextHookEx(hhk: *mut c_void, code: i32, wparam: usize, lparam: isize) -> isize;
+    fn CallWindowProcW(prev: *mut c_void, hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn SetWindowsHookExW(idhook: i32, lpfn: *const c_void, hmod: *mut c_void, tid: u32) -> *mut c_void;
+    fn UnhookWindowsHookEx(hhk: *mut c_void) -> i32;
+    fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, v: isize) -> isize;
+    fn GetPropW(hwnd: Hwnd, name: *const u16) -> *mut c_void;
+    fn SetPropW(hwnd: Hwnd, name: *const u16, data: *mut c_void) -> i32;
+    fn RemovePropW(hwnd: Hwnd, name: *const u16) -> *mut c_void;
+    fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
+    fn FindWindowExW(parent: Hwnd, after: Hwnd, class: *const u16, title: *const u16) -> Hwnd;
+    fn EnumWindows(cb: usize, lparam: isize) -> i32;
+    fn EnumChildWindows(parent: Hwnd, cb: usize, lparam: isize) -> i32;
+    fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+    fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+    fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn SendMessageTimeoutW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize, flags: u32, timeout: u32, result: *mut usize) -> isize;
+    fn InvalidateRect(hwnd: Hwnd, rect: *const c_void, erase: i32) -> i32;
+    fn UpdateWindow(hwnd: Hwnd) -> i32;
+    fn SetTimer(hwnd: Hwnd, id: usize, elapse: u32, func: usize) -> usize;
+    fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
+    fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn GetDC(hwnd: Hwnd) -> *mut c_void;
+    fn ReleaseDC(hwnd: Hwnd, dc: *mut c_void) -> i32;
+    fn GetPixel(dc: *mut c_void, x: i32, y: i32) -> u32;
+    fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
+    fn SetCapture(hwnd: Hwnd) -> Hwnd;
+    fn ReleaseCapture() -> i32;
+    fn GetLocalTime(st: *mut SystemTime);
+    fn DrawTextW(hdc: *mut c_void, text: *const u16, len: i32, rect: *mut Rect, flags: u32) -> i32;
+    fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+    fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+    fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn BeginPaint(hwnd: Hwnd, ps: *mut PaintStruct) -> *mut c_void;
+    fn EndPaint(hwnd: Hwnd, ps: *const PaintStruct) -> i32;
+    fn FillRect(hdc: *mut c_void, rect: *const Rect, brush: *mut c_void) -> i32;
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: *mut c_void,
+    f_erase: i32,
+    rc_paint: Rect,
+    f_restore: i32,
+    f_inc_update: i32,
+    rgb_reserved: [u8; 32],
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strikeout: u32,
+        charset: u32,
+        out_prec: u32,
+        clip_prec: u32,
+        quality: u32,
+        pitch: u32,
+        face: *const u16,
+    ) -> *mut c_void;
+    fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
+    fn DeleteObject(obj: *mut c_void) -> i32;
+    fn GetTextExtentPoint32W(hdc: *mut c_void, s: *const u16, len: i32, sz: *mut Size) -> i32;
+    fn CreateSolidBrush(color: u32) -> *mut c_void;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
+    fn GetLastError() -> u32;
+}
+
+#[repr(C)]
+struct OsVersionInfoW {
+    size: u32,
+    major: u32,
+    minor: u32,
+    build: u32,
+    platform_id: u32,
+    csd: [u16; 128],
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+}
+
+/// 是否 Windows 11（内部版本 >= 22000）。
+/// Win11 任务栏是 XAML 合成的，TrayClockWClass 的 GDI 自绘叠加方式与 Win10 不同，
+/// 在 Win11 上保持系统原生绘制，只保留点击/右键拦截，避免背景块或双绘风险。
+fn is_win11() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| unsafe {
+        let mut vi: OsVersionInfoW = std::mem::zeroed();
+        vi.size = std::mem::size_of::<OsVersionInfoW>() as u32;
+        RtlGetVersion(&mut vi) == 0 && vi.major >= 10 && vi.build >= 22000
+    })
+}
+
+
+const WM_SETTEXT: u32 = 0x000C;
+const WM_PAINT: u32 = 0x000F;
+const WM_TIMER: u32 = 0x0113;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const GWLP_WNDPROC: i32 = -4;
+const TIMER_ID: usize = 0x7A69;
+const ATTACH_MSG: u32 = 0x8005; // 与主程序约定的触发附着消息
+
+static HOOK: AtomicIsize = AtomicIsize::new(0);
+static LAST_KEY: AtomicI64 = AtomicI64::new(0);
+/// 上次检测到的任务栏明暗：2 = 未检测，1 = 浅色，0 = 深色
+static LIGHT_STATE: AtomicU32 = AtomicU32::new(2);
+
+fn w(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+static PROP_ORIG: LazyLock<Vec<u16>> = LazyLock::new(|| w("ZhishiClockOrigProc"));
+static PROP_ON: LazyLock<Vec<u16>> = LazyLock::new(|| w("ZhishiClockOn"));
+static CLS_SHELL: LazyLock<Vec<u16>> = LazyLock::new(|| w("Shell_TrayWnd"));
+static CLS_SECONDARY: LazyLock<Vec<u16>> = LazyLock::new(|| w("Shell_SecondaryTrayWnd"));
+static CLS_NOTIFY: LazyLock<Vec<u16>> = LazyLock::new(|| w("TrayNotifyWnd"));
+static CLS_CLOCK: LazyLock<Vec<u16>> = LazyLock::new(|| w("TrayClockWClass"));
+static MAIN_TITLE: LazyLock<Vec<u16>> = LazyLock::new(|| w("知时日历"));
+const TOGGLE_MSG_ID: u32 = 0x8006;
+const DETACH_MSG_ID: u32 = 0x8007;
+const MENU_MSG_ID: u32 = 0x8008;
+
+static FACE: LazyLock<Vec<u16>> = LazyLock::new(|| w("Microsoft YaHei UI"));
+static EMPTY: LazyLock<Vec<u16>> = LazyLock::new(|| w(""));
+
+// ---------------------------------------------------------------------------
+// 对外接口
+// ---------------------------------------------------------------------------
+
+/// 安装全局消息钩子（注入任务栏线程），返回钩子句柄（0 = 失败）。
+#[no_mangle]
+pub extern "system" fn zhishi_clock_install() -> isize {
+    unsafe {
+        let cur = HOOK.load(Ordering::Relaxed);
+        if cur != 0 {
+            // 已安装过：补发一次附着消息（任务栏可能被重建）
+            send_attach();
+            return cur;
+        }
+        let mut hmod: *mut c_void = std::ptr::null_mut();
+        // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS(4) | UNCHANGED_REFCOUNT(2)
+        GetModuleHandleExW(0x6, zhishi_clock_install as *const u16, &mut hmod);
+        if hmod.is_null() {
+            return 0;
+        }
+        let tray = FindWindowW(CLS_SHELL.as_ptr(), std::ptr::null());
+        if tray.is_null() {
+            return 0;
+        }
+        let tid = GetWindowThreadProcessId(tray, std::ptr::null_mut());
+        if tid == 0 {
+            return 0;
+        }
+        let hk = SetWindowsHookExW(4 /*WH_CALLWNDPROC*/, zhishi_clock_hook as usize as *const c_void, hmod, tid);
+        if hk.is_null() {
+            return 0;
+        }
+        HOOK.store(hk as isize, Ordering::Relaxed);
+        send_attach();
+        hk as isize
+    }
+}
+
+/// 卸载钩子（主程序退出时调用）。
+#[no_mangle]
+pub extern "system" fn zhishi_clock_uninstall(hk: isize) {
+    unsafe {
+        if hk != 0 {
+            UnhookWindowsHookEx(hk as *mut c_void);
+        }
+        let cur = HOOK.load(Ordering::Relaxed);
+        if cur == hk {
+            HOOK.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 通知任务栏时钟窗口还原为系统原生样式（同步等待处理完成，确保之后卸载钩子安全）。
+#[no_mangle]
+pub extern "system" fn zhishi_clock_detach() {
+    unsafe {
+        let mut cs = Clocks {
+            arr: [std::ptr::null_mut(); 8],
+            n: 0,
+        };
+        EnumWindows(enum_tray as usize, &mut cs as *mut Clocks as isize);
+        for i in 0..cs.n {
+            let mut out: usize = 0;
+            SendMessageTimeoutW(cs.arr[i], DETACH_MSG_ID, 0, 0, 0x0002, 1000, &mut out);
+        }
+    }
+}
+
+/// WH_CALLWNDPROC 的 lParam 结构。
+#[repr(C)]
+struct CwpStruct {
+    lparam: isize,
+    wparam: usize,
+    message: u32,
+    hwnd: Hwnd,
+}
+
+/// 线程钩子回调（在任务栏线程执行）：收到触发消息时执行附着。
+#[no_mangle]
+pub extern "system" fn zhishi_clock_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+    unsafe {
+        if code >= 0 && lparam != 0 {
+            let c = &*(lparam as *const CwpStruct);
+            if c.message == ATTACH_MSG {
+                attach_all();
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 查找与附着
+// ---------------------------------------------------------------------------
+
+struct Clocks {
+    arr: [Hwnd; 8],
+    n: usize,
+}
+
+/// 同步发送触发消息（CALLWNDPROC 钩子只拦截 SendMessage，不拦截 posted 消息）。
+fn send_attach() {
+    unsafe {
+        let mut cs = Clocks {
+            arr: [std::ptr::null_mut(); 8],
+            n: 0,
+        };
+        EnumWindows(enum_tray as usize, &mut cs as *mut Clocks as isize);
+        for i in 0..cs.n {
+            SendMessageW(cs.arr[i], ATTACH_MSG, 0, 0);
+        }
+    }
+}
+
+unsafe extern "system" fn enum_tray(hwnd: Hwnd, lparam: isize) -> i32 {
+    let mut buf = [0u16; 48];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), 48);
+    if n <= 0 {
+        return 1;
+    }
+    let name = &buf[..n as usize];
+    let shell: &[u16] = &CLS_SHELL[..CLS_SHELL.len() - 1];
+    let sec: &[u16] = &CLS_SECONDARY[..CLS_SECONDARY.len() - 1];
+    if name == shell || name == sec {
+        if let Some(c) = find_clock(hwnd) {
+            let cs = &mut *(lparam as *mut Clocks);
+            if cs.n < cs.arr.len() {
+                cs.arr[cs.n] = c;
+                cs.n += 1;
+            }
+        }
+    }
+    1
+}
+
+unsafe fn find_clock(tray: Hwnd) -> Option<Hwnd> {
+    let notify = FindWindowExW(tray, std::ptr::null_mut(), CLS_NOTIFY.as_ptr(), std::ptr::null());
+    if !notify.is_null() {
+        let c = FindWindowExW(notify, std::ptr::null_mut(), CLS_CLOCK.as_ptr(), std::ptr::null());
+        if !c.is_null() {
+            return Some(c);
+        }
+    }
+    let c = FindWindowExW(tray, std::ptr::null_mut(), CLS_CLOCK.as_ptr(), std::ptr::null());
+    if !c.is_null() {
+        return Some(c);
+    }
+    let mut found: Hwnd = std::ptr::null_mut();
+    EnumChildWindows(tray, enum_find_clock as usize, &mut found as *mut Hwnd as isize);
+    if found.is_null() {
+        None
+    } else {
+        Some(found)
+    }
+}
+
+unsafe extern "system" fn enum_find_clock(hwnd: Hwnd, lparam: isize) -> i32 {
+    let mut buf = [0u16; 48];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), 48);
+    let clock: &[u16] = &CLS_CLOCK[..CLS_CLOCK.len() - 1];
+    if n > 0 && &buf[..n as usize] == clock {
+        *(lparam as *mut Hwnd) = hwnd;
+        return 0;
+    }
+    1
+}
+
+unsafe fn attach_all() {
+    let mut cs = Clocks {
+        arr: [std::ptr::null_mut(); 8],
+        n: 0,
+    };
+    EnumWindows(enum_tray as usize, &mut cs as *mut Clocks as isize);
+    for i in 0..cs.n {
+        attach_clock(cs.arr[i]);
+    }
+}
+
+unsafe fn attach_clock(hwnd: Hwnd) {
+    if hwnd.is_null() || !GetPropW(hwnd, PROP_ON.as_ptr()).is_null() {
+        return;
+    }
+    let orig = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    if orig == 0 {
+        return;
+    }
+    SetPropW(hwnd, PROP_ORIG.as_ptr(), orig as *mut c_void);
+    SetPropW(hwnd, PROP_ON.as_ptr(), 1 as *mut c_void);
+    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, clock_wndproc as usize as isize);
+    SetTimer(hwnd, TIMER_ID, 1000, 0);
+    LAST_KEY.store(0, Ordering::Relaxed);
+    LIGHT_STATE.store(2, Ordering::Relaxed);
+    InvalidateRect(hwnd, std::ptr::null(), 1);
+    UpdateWindow(hwnd);
+}
+
+unsafe fn detach_clock(hwnd: Hwnd) {
+    let orig = GetPropW(hwnd, PROP_ORIG.as_ptr()) as isize;
+    if orig == 0 {
+        return;
+    }
+    KillTimer(hwnd, TIMER_ID);
+    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig);
+    RemovePropW(hwnd, PROP_ORIG.as_ptr());
+    RemovePropW(hwnd, PROP_ON.as_ptr());
+    LAST_KEY.store(0, Ordering::Relaxed);
+    LIGHT_STATE.store(2, Ordering::Relaxed);
+    // 让时钟恢复系统绘制
+    InvalidateRect(hwnd, std::ptr::null(), 1);
+    UpdateWindow(hwnd);
+}
+
+// ---------------------------------------------------------------------------
+// 子类化窗口过程
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    let orig = GetPropW(hwnd, PROP_ORIG.as_ptr()) as isize;
+    if orig == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let call_orig = |m: u32, wp: usize, lp: isize| -> isize {
+        CallWindowProcW(orig as *mut c_void, hwnd, m, wp, lp)
+    };
+    if msg == WM_LBUTTONDOWN {
+        SetCapture(hwnd);
+        return 0;
+    }
+    if msg == WM_LBUTTONUP {
+        ReleaseCapture();
+        notify_toggle();
+        return 0;
+    }
+    if msg == WM_RBUTTONDOWN {
+        return 0;
+    }
+    if msg == WM_RBUTTONUP {
+        notify_menu();
+        return 0;
+    }
+    if msg == DETACH_MSG_ID {
+        detach_clock(hwnd);
+        return 0;
+    }
+    match msg {
+        WM_TIMER => {
+            if wparam == TIMER_ID {
+                if is_win11() {
+                    // Win11 保持系统原生绘制，系统自己的计时器负责刷新
+                    return 0;
+                }
+                let mut st = SystemTime::default();
+                GetLocalTime(&mut st);
+                let key = (st.year as i64) * 100_000_000
+                    + (st.month as i64) * 1_000_000
+                    + (st.day as i64) * 10_000
+                    + (st.hour as i64) * 100
+                    + st.minute as i64;
+                let key_changed = key != LAST_KEY.load(Ordering::Relaxed);
+                if key_changed {
+                    LAST_KEY.store(key, Ordering::Relaxed);
+                }
+                // 任务栏主题（深/浅）变化时重绘一次：浅色主题下交回系统原生绘制
+                let light = taskbar_is_light(hwnd) as u32;
+                let prev = LIGHT_STATE.swap(light, Ordering::Relaxed);
+                if prev != 2 && prev != light {
+                    InvalidateRect(hwnd, std::ptr::null(), 1);
+                } else if key_changed {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            } else {
+                call_orig(WM_TIMER, wparam, lparam)
+            }
+        }
+        WM_PAINT => {
+            if is_win11() || taskbar_is_light(hwnd) {
+                // Win11：保持系统原生样式；浅色任务栏：黑色加法填充会变成白字贴浅底，同样交回原窗口过程
+                call_orig(WM_PAINT, wparam, lparam)
+            } else {
+                paint_clock(hwnd);
+                0
+            }
+        }
+        WM_ERASEBKGND => {
+            if is_win11() || taskbar_is_light(hwnd) {
+                call_orig(WM_ERASEBKGND, wparam, lparam)
+            } else {
+                1
+            }
+        }
+        WM_LBUTTONDBLCLK => 0,
+        _ => call_orig(msg, wparam, lparam),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 任务栏明暗检测
+// ---------------------------------------------------------------------------
+
+unsafe fn screen_pixel(x: i32, y: i32) -> Option<u32> {
+    let sw = GetSystemMetrics(0 /*SM_CXSCREEN*/);
+    let sh = GetSystemMetrics(1 /*SM_CYSCREEN*/);
+    if x < 0 || y < 0 || x >= sw || y >= sh {
+        return None;
+    }
+    let sdc = GetDC(std::ptr::null_mut());
+    if sdc.is_null() {
+        return None;
+    }
+    let px = GetPixel(sdc, x, y);
+    ReleaseDC(std::ptr::null_mut(), sdc);
+    if px == 0xFFFF_FFFF || px == 0xFFFF_FFFE {
+        None
+    } else {
+        Some(px)
+    }
+}
+
+/// 采样时钟窗口紧邻的任务栏像素，平均亮度 >= 150 认为是浅色任务栏。
+unsafe fn taskbar_is_light(hwnd: Hwnd) -> bool {
+    let mut wr = Rect::default();
+    if GetWindowRect(hwnd, &mut wr) == 0 {
+        return false;
+    }
+    let cy = (wr.top + wr.bottom) / 2 + (wr.bottom - wr.top) / 6;
+    // 只取时钟左右两侧（同一任务栏横带内）；上下方向可能超出任务栏落到桌面壁纸
+    let pts = [
+        (wr.left - 4, cy),
+        (wr.left - 10, cy),
+        (wr.right + 4, cy),
+        (wr.right + 10, cy),
+    ];
+    let mut sum = 0u32;
+    let mut n = 0u32;
+    for (x, y) in pts {
+        if let Some(px) = screen_pixel(x, y) {
+            let r = px & 0xff;
+            let g = (px >> 8) & 0xff;
+            let b = (px >> 16) & 0xff;
+            sum += (r * 299 + g * 587 + b * 114) / 1000;
+            n += 1;
+        }
+    }
+    n > 0 && sum / n >= 150
+}
+
+unsafe fn notify_toggle() {
+    let app = FindWindowW(std::ptr::null(), MAIN_TITLE.as_ptr());
+    if app.is_null() {
+        return;
+    }
+    PostMessageW(app, TOGGLE_MSG_ID, 0, 0);
+}
+
+unsafe fn notify_menu() {
+    let app = FindWindowW(std::ptr::null(), MAIN_TITLE.as_ptr());
+    if app.is_null() {
+        return;
+    }
+    PostMessageW(app, MENU_MSG_ID, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 绘制（完全自绘：填任务栏底色 + 两行文字）
+// ---------------------------------------------------------------------------
+
+unsafe fn paint_clock(hwnd: Hwnd) {
+    let mut ps: PaintStruct = std::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    if hdc.is_null() {
+        return;
+    }
+    let mut rc = Rect::default();
+    GetClientRect(hwnd, &mut rc);
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 6 || h <= 6 {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
+    // 窗口表面按加法方式合成：纯黑填充等于透明（透出任务栏底色），文字用白色叠加。
+    let brush = CreateSolidBrush(0x0000_0000);
+    if !brush.is_null() {
+        FillRect(hdc, &rc, brush);
+        DeleteObject(brush);
+    }
+
+    let mut st = SystemTime::default();
+    GetLocalTime(&mut st);
+    let wd = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+    let line1 = format!("{:02}:{:02} {}", st.hour, st.minute, wd[(st.dow as usize).min(6)]);
+    let line2 = format!("{:04}-{:02}-{:02}", st.year, st.month, st.day);
+    let w1: Vec<u16> = line1.encode_utf16().collect();
+    let w2: Vec<u16> = line2.encode_utf16().collect();
+
+    // 字号自适应：以窗口高度为基准，宽度放不下时逐级缩小
+    let pad = (w / 16).max(2);
+    let max_w = w - pad * 2;
+    let mut fpx = ((h as f32) * 0.30).round() as i32;
+    if fpx < 8 {
+        fpx = 8;
+    }
+    let mut font: *mut c_void = std::ptr::null_mut();
+    let mut old_font: *mut c_void = std::ptr::null_mut();
+    for _ in 0..12 {
+        let f = CreateFontW(
+            -fpx,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET
+            0,
+            0,
+            5, // CLEARTYPE_QUALITY
+            0,
+            FACE.as_ptr(),
+        );
+        if f.is_null() {
+            break;
+        }
+        old_font = SelectObject(hdc, f);
+        let mut s1 = Size::default();
+        let mut s2 = Size::default();
+        GetTextExtentPoint32W(hdc, w1.as_ptr(), w1.len() as i32, &mut s1);
+        GetTextExtentPoint32W(hdc, w2.as_ptr(), w2.len() as i32, &mut s2);
+        if s1.cx.max(s2.cx) <= max_w || fpx <= 8 {
+            font = f;
+            break;
+        }
+        SelectObject(hdc, old_font);
+        DeleteObject(f);
+        old_font = std::ptr::null_mut();
+        fpx -= 1;
+    }
+
+    if !font.is_null() {
+        SetBkMode(hdc, 1 /*TRANSPARENT*/);
+        SetTextColor(hdc, 0x00FF_FFFF);
+        let lh = ((fpx as f32) * 1.42).round() as i32;
+        let total = lh * 2;
+        let top = (h - total) / 2;
+        let mut r1 = Rect {
+            left: 0,
+            top,
+            right: w,
+            bottom: top + lh,
+        };
+        let mut r2 = Rect {
+            left: 0,
+            top: top + lh,
+            right: w,
+            bottom: top + total,
+        };
+        let flags = 0x0001 /*DT_CENTER*/ | 0x0004 /*DT_VCENTER*/ | 0x0020 /*DT_SINGLELINE*/ | 0x8000 /*DT_NOPREFIX*/;
+        DrawTextW(hdc, w1.as_ptr(), w1.len() as i32, &mut r1, flags);
+        DrawTextW(hdc, w2.as_ptr(), w2.len() as i32, &mut r2, flags);
+        SelectObject(hdc, old_font);
+        DeleteObject(font);
+    }
+    EndPaint(hwnd, &ps);
+}

@@ -1,0 +1,938 @@
+//! 界面状态与绘制：主面板（标题栏 / 天气+时间 / 月历 / 黄历）按 index.html 的 CSS 1:1 还原。
+
+use std::cell::RefCell;
+
+use windows_canvas::{ColorF, DrawingSession, Matrix3x2, Rect, Vector2};
+use windows_text::FontWeight;
+
+use crate::anim::{ease_out, Fade, OneShot};
+use crate::calendar::{self, Almanac, Date, SubKind, WEEK};
+use crate::gfx::{Painter, Ts};
+use crate::icons;
+use crate::interact::{Act, Hot};
+use crate::theme::*;
+use crate::ui_settings::{self, Settings, WxMode};
+use crate::ui_wx::{self, WxTab};
+use crate::wx::{self, WxData};
+
+pub const PANEL_W: f32 = 372.0;
+pub const PANEL_H: f32 = 668.0;
+
+pub const WEIGHT_NORMAL: FontWeight = FontWeight::NORMAL;
+pub const WEIGHT_MEDIUM: FontWeight = FontWeight(500);
+pub const WEIGHT_SEMI: FontWeight = FontWeight(600);
+pub const WEIGHT_BOLD: FontWeight = FontWeight::BOLD;
+
+// ---------------------------------------------------------------------------
+// 状态
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub enum WxView {
+    /// 正在获取 / 定位中（显示“正在获取天气…”与占位图标）
+    Loading { city: String },
+    /// 获取失败：图标占位 + 错误提示
+    Error { city: String, msg: String },
+    /// 已获取到天气数据
+    Ok(WxData),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PickerKind {
+    Year,
+    Month,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Picker {
+    pub kind: PickerKind,
+    /// 年份面板每页 12 年的起始年
+    pub base: i32,
+}
+
+/// 天气详情弹窗的运行时状态（打开即存在）。
+pub struct WxModal {
+    pub tab: WxTab,
+    pub anim: OneShot,
+    pub spin: Option<f64>,
+}
+
+#[derive(Clone)]
+pub struct Cell {
+    pub date: Date,
+    pub out: bool,
+    pub today: bool,
+    pub selected: bool,
+    pub num: String,
+    pub sub: String,
+    pub kind: SubKind,
+    /// 休/班角标：Some(true)=休，Some(false)=班
+    pub tag: Option<bool>,
+}
+
+pub struct Ui {
+    pub today: Date,
+    pub view_y: i32,
+    /// 1..=12
+    pub view_m: u32,
+    pub selected: Date,
+    pub hms: (u32, u32, u32),
+    pub wx: WxView,
+    pub wx_tab: WxTab,
+    /// 是否显示悬停天气卡（交互命中时开启；离屏截图也用它）
+    pub hover_wx: bool,
+    /// 年月选择器
+    pub picker: Option<Picker>,
+    /// 设置覆盖层
+    pub settings: Option<Settings>,
+    /// 天气详情弹窗
+    pub wxw: Option<WxModal>,
+
+    // 交互与动画状态
+    pub now: f64,
+    pub pointer: (f32, f32),
+    pub hover: Option<Hot>,
+    pub hov: Vec<(Hot, f32)>,
+    pub hots: RefCell<Vec<(Hot, Rect)>>,
+    pub pop: OneShot,
+    pub picker_anim: OneShot,
+    pub settings_anim: OneShot,
+    pub al_anim: OneShot,
+    pub wxc: Fade,
+    pub down: Option<Hot>,
+    pub dragging: bool,
+    /// 视图侧天气配置（由宿主/控制器同步）
+    pub wx_mode: WxMode,
+    pub city_name: String,
+    pub geo_failed: bool,
+    /// 开机自动启动开关（与设置项同步）
+    pub auto_start: bool,
+    pub(crate) search_due: Option<f64>,
+    pub(crate) search_q: String,
+    pub(crate) acts: Vec<Act>,
+
+    // 派生显示数据（rebuild 时刷新）
+    pub clock_date: String,
+    pub clock_sub: String,
+    pub year_label: String,
+    pub month_label: String,
+    pub cells: Vec<Cell>,
+    pub al_title: String,
+    pub al: Almanac,
+}
+
+impl Ui {
+    pub fn new(today: Date, hms: (u32, u32, u32)) -> Self {
+        let mut ui = Self {
+            today,
+            view_y: today.y,
+            view_m: today.m,
+            selected: today,
+            hms,
+            wx: WxView::Loading { city: "北京".into() },
+            wx_tab: WxTab::Daily,
+            hover_wx: false,
+            picker: None,
+            settings: None,
+            wxw: None,
+            now: 0.0,
+            pointer: (-1.0, -1.0),
+            hover: None,
+            hov: Vec::new(),
+            hots: RefCell::new(Vec::new()),
+            pop: OneShot::new(0.22),
+            picker_anim: OneShot::new(0.16),
+            settings_anim: OneShot::new(0.18),
+            al_anim: OneShot::new(0.2),
+            wxc: Fade::new(),
+            down: None,
+            dragging: false,
+            wx_mode: WxMode::Auto,
+            city_name: "北京".into(),
+            geo_failed: false,
+            auto_start: true,
+            search_due: None,
+            search_q: String::new(),
+            acts: Vec::new(),
+            clock_date: String::new(),
+            clock_sub: String::new(),
+            year_label: String::new(),
+            month_label: String::new(),
+            cells: Vec::new(),
+            al_title: String::new(),
+            al: calendar::almanac(today),
+        };
+        ui.rebuild();
+        ui
+    }
+
+    /// 重新计算与日期/视图/选中相关的所有显示文本（耗时约几十毫秒，仅在状态变化时调用）。
+    pub fn rebuild(&mut self) {
+        // 顶部时钟的日期与农历倒计时
+        self.clock_date = format!(
+            "{}年{}月{}日 {}",
+            self.today.y, self.today.m, self.today.d, WEEK[self.today.weekday_sun0() as usize]
+        );
+        let info = calendar::day_info(self.today);
+        let mut sub = format!("农历{}{}", info.lunar_month_cn(), info.lunar_day_name());
+        if let Some((name, days)) = calendar::next_major_festival(self.today) {
+            let cd = if days == 0 {
+                format!("今天是 {name}")
+            } else {
+                format!("距 {name} {days} 天")
+            };
+            sub.push_str(" · ");
+            sub.push_str(&cd);
+        }
+        self.clock_sub = sub;
+
+        // 年月标题
+        self.year_label = format!("{}年", self.view_y);
+        self.month_label = format!("{}月", self.view_m);
+
+        // 42 格月历（周一为首列）
+        self.cells.clear();
+        let first = Date::new(self.view_y, self.view_m, 1);
+        let first_dow = first.weekday_mon0() as i64;
+        for i in 0..42i64 {
+            let d = first.add_days(i - first_dow);
+            let out = d.m != self.view_m;
+            let info = calendar::day_info(d);
+            let (sub, kind) = calendar::sub_label(&info, out);
+            // 跨月日期同样显示法定休/班（如 1 月初的元旦假期）
+            let tag = if info.is_rest {
+                Some(true)
+            } else if info.is_work {
+                Some(false)
+            } else {
+                None
+            };
+            self.cells.push(Cell {
+                date: d,
+                out,
+                today: d == self.today,
+                selected: d == self.selected,
+                num: d.d.to_string(),
+                sub,
+                kind,
+                tag,
+            });
+        }
+
+        // 黄历
+        let s = self.selected;
+        let sinfo = calendar::day_info(s);
+        self.al_title = format!(
+            "{}月{}日 {} · {}{}",
+            s.m, s.d, WEEK[s.weekday_sun0() as usize], sinfo.lunar_month_cn(), sinfo.lunar_day_name()
+        );
+        self.al = calendar::almanac(s);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 绘制
+// ---------------------------------------------------------------------------
+
+pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
+    ui.clear_hots();
+    let base = s.transform();
+    let ph = panel_height(p, ui);
+
+    // 主面板入场 pop（.22s ease-out：opacity 0→1、translateY(8px)→0、scale .985→1）
+    let pop_p = ui.pop.eased(ui.now);
+    if pop_p < 0.9999 {
+        let k = 0.985 + 0.015 * pop_p;
+        let ty = 8.0 * (1.0 - pop_p);
+        let m = Matrix3x2::translation(0.0, ty)
+            * Matrix3x2::translation(-PANEL_W / 2.0, -ph / 2.0)
+            * Matrix3x2::scale(k, k)
+            * Matrix3x2::translation(PANEL_W / 2.0, ph / 2.0);
+        s.set_transform(&(m * base));
+        p.set_alpha(pop_p);
+    }
+
+    draw_panel_bg(p, s, ph);
+    draw_titlebar(p, s, ui);
+    draw_hero(p, s, ui);
+    draw_calendar(p, s, ui);
+    draw_almanac(p, s, ui);
+
+    s.set_transform(&base);
+    p.set_alpha(1.0);
+
+    // 年月选择器（覆盖在日历上方，z-index 30）
+    if let Some(pk) = &ui.picker {
+        let pe = ui.picker_anim.eased(ui.now);
+        let h = picker_h(pk.kind);
+        let cx = 14.0 + 344.0 / 2.0;
+        let cy = 166.5 + h / 2.0;
+        let k = if ui.picker_anim.start.is_some() { 0.985 + 0.015 * pe } else { 1.0 };
+        let ty = if ui.picker_anim.start.is_some() { 8.0 * (1.0 - pe) } else { 0.0 };
+        let m = Matrix3x2::translation(-cx, -cy) * Matrix3x2::scale(k, k) * Matrix3x2::translation(cx, cy + ty);
+        p.set_alpha(pe);
+        s.set_transform(&(m * base));
+        draw_picker(p, s, ui, pk);
+        s.set_transform(&base);
+        p.set_alpha(1.0);
+    }
+
+    // 悬停天气卡（z-index 60）
+    let card_vis = ui.hover_wx || ui.wxc.v > 0.001;
+    let card_ok = ui.settings.is_none() && ui.wxw.is_none();
+    if card_vis && card_ok {
+        let ce = if ui.hover_wx { 1.0 } else { ui.wxc.eased() };
+        let card_alpha = if ui.hover_wx { 1.0 } else { ui.wxc.v };
+        let m = if ui.hover_wx {
+            Matrix3x2::identity()
+        } else {
+            let k = 0.985 + 0.015 * ce;
+            let ty = -5.0 * (1.0 - ce);
+            Matrix3x2::translation(-18.0, -125.5) * Matrix3x2::scale(k, k) * Matrix3x2::translation(18.0, 125.5 + ty)
+        };
+        p.set_alpha(card_alpha);
+        s.set_transform(&(m * base));
+        let ch = match &ui.wx {
+            WxView::Ok(w) => ui_wx::draw_wx_card(p, s, 18.0, 125.5, w, true),
+            WxView::Loading { city } => ui_wx::draw_wx_card_msg(p, s, 18.0, 125.5, city, None, true, true),
+            WxView::Error { city, msg } => {
+                let mm = if msg.is_empty() { None } else { Some(msg.as_str()) };
+                ui_wx::draw_wx_card_msg(p, s, 18.0, 125.5, city, mm, false, true)
+            }
+        };
+        // 卡片与上方 12px 桥接区（CSS .wxc::before）保持 hover
+        if matches!(ui.hover, Some(Hot::WxTrigger) | Some(Hot::WxCard)) || ui.hover_wx {
+            ui.add_hot(Hot::WxCard, 18.0, 125.5 - 12.0, ui_wx::CARD_W, ch + 12.0);
+        }
+        s.set_transform(&base);
+        p.set_alpha(1.0);
+    }
+
+    // 设置覆盖层（z-index 50）
+    if let Some(st) = &ui.settings {
+        let se = ui.settings_anim.eased(ui.now);
+        let tx = if ui.settings_anim.start.is_some() { 14.0 * (1.0 - se) } else { 0.0 };
+        let m = Matrix3x2::translation(tx, 0.0);
+        p.set_alpha(se);
+        s.set_transform(&(m * base));
+        ui_settings::draw_settings(p, s, st, ui);
+        s.set_transform(&base);
+        p.set_alpha(1.0);
+    }
+
+    // 天气详情弹窗（遮罩 + 居中弹窗，独立浮层）
+    if let Some(md) = &ui.wxw {
+        if let WxView::Ok(w) = &ui.wx {
+            let width = (PANEL_W - 36.0).min(ui_wx::WXW_W);
+            let h = ui_wx::wxw_height(p, w, md.tab, width);
+            let x = (PANEL_W - width) / 2.0;
+            let y = (ph - h) / 2.0;
+            let (pm, pd) = match md.anim.start {
+                None => (1.0, 1.0),
+                Some(t0) => {
+                    let t = (ui.now - t0) as f32;
+                    (ease_out((t / 0.16).clamp(0.0, 1.0)), ease_out((t / 0.2).clamp(0.0, 1.0)))
+                }
+            };
+            // 遮罩 fadeIn .16s
+            p.set_alpha(pm);
+            p.fill_rect(s, 0.0, 0.0, PANEL_W, ph, rgba(10, 18, 30, 0.42));
+            p.set_alpha(1.0);
+            ui.add_hot(Hot::WxwMask, 0.0, 0.0, PANEL_W, ph);
+
+            // 弹窗 pop .2s
+            let k = 0.985 + 0.015 * pd;
+            let ty = 8.0 * (1.0 - pd);
+            let m = Matrix3x2::translation(-(x + width / 2.0), -(y + h / 2.0))
+                * Matrix3x2::scale(k, k)
+                * Matrix3x2::translation(x + width / 2.0, y + h / 2.0 + ty);
+            p.set_alpha(pd);
+            s.set_transform(&(m * base));
+            ui_wx::draw_wx_window(p, s, ui, x, y, width, w, md.tab, true);
+            s.set_transform(&base);
+            p.set_alpha(1.0);
+        }
+    }
+}
+
+pub fn picker_h(kind: PickerKind) -> f32 {
+    match kind {
+        PickerKind::Year => 176.0,
+        PickerKind::Month => 165.5,
+    }
+}
+
+fn draw_panel_bg(p: &Painter, s: &DrawingSession, h: f32) {
+    p.fill_rrect_linear(
+        s,
+        0.0,
+        0.0,
+        PANEL_W,
+        h,
+        0.0,
+        180.0,
+        &[(0.0, PANEL_TOP), (1.0, PANEL_BOTTOM)],
+    );
+}
+
+fn draw_titlebar(p: &Painter, s: &DrawingSession, ui: &Ui) {
+    // 空白标题栏可拖动（先登记，按钮后登记以覆盖）
+    ui.add_hot(Hot::Titlebar, 14.0, 12.0, 352.0, 30.0);
+
+    let name = Ts::new(13.0, WEIGHT_BOLD, 0.0).ls(0.6);
+    let nw = p.text(s, 18.0, 17.25, "知时日历", &name, TEXT);
+    let ver = Ts::new(10.5, WEIGHT_NORMAL, 0.0).ls(0.2);
+    p.text(s, 18.0 + nw + 6.0, 19.25, "v1.0.0", &ver, TEXT3);
+
+    // 设置（齿轮 16×16）
+    ui.add_hot(Hot::SettingsBtn, 302.0, 11.0, 32.0, 28.0);
+    let sh = ui.ham(Hot::SettingsBtn);
+    if sh > 0.001 {
+        p.fill_rrect(s, 302.0, 11.0, 32.0, 28.0, 7.0, black(0.06 * sh));
+    }
+    p.icon(s, &icons::GEAR, 302.0 + 8.0, 11.0 + 6.0, 16.0, mix(TEXT2, TEXT, sh));
+
+    // 关闭（14×14）
+    ui.add_hot(Hot::CloseBtn, 334.0, 11.0, 32.0, 28.0);
+    let ch = ui.ham(Hot::CloseBtn);
+    if ch > 0.001 {
+        p.fill_rrect(s, 334.0, 11.0, 32.0, 28.0, 7.0, mix(black(0.0), ColorF::from_rgb8(0xe8, 0x11, 0x23), ch));
+    }
+    p.icon(s, &icons::CLOSE, 334.0 + 9.0, 11.0 + 7.0, 14.0, mix(TEXT2, WHITE, ch));
+}
+
+fn draw_hero(p: &Painter, s: &DrawingSession, ui: &Ui) {
+    // 白色卡片
+    let (cx, cy, cw, ch) = (14.0f32, 44.0f32, 344.0f32, 84.5f32);
+    // 0 1px 2px rgba(0,0,0,.03) 外阴影
+    p.fill_rrect(s, cx, cy + 1.0, cw, ch, 11.0, black(0.02));
+    p.fill_rrect(s, cx, cy, cw, ch, 11.0, WHITE);
+    p.inset_border(s, cx, cy, cw, ch, 11.0, black(0.06), 1.0);
+
+    // 左侧天气（仅当天）：hover 背景 + 命中区
+    ui.add_hot(Hot::WxTrigger, 26.0, 54.0, 120.0, 64.5);
+    let hw = ui.ham(Hot::WxTrigger);
+    if hw > 0.001 {
+        p.fill_rrect(s, 26.0, 54.0, 120.0, 64.5, 8.0, black(0.035 * hw));
+    }
+    let (icon, temp, desc, sub): (&icons::Icon, String, String, String) = match &ui.wx {
+        WxView::Loading { city } => (
+            &icons::WX_NONE,
+            "--°".to_string(),
+            "正在获取天气…".to_string(),
+            city.clone(),
+        ),
+        WxView::Error { city, msg: _ } => (
+            &icons::WX_NONE,
+            "--°".to_string(),
+            "天气获取失败 · 点击重试".to_string(),
+            city.clone(),
+        ),
+        WxView::Ok(w) => {
+            let c = w.cur();
+            (
+                c.kind.icon(),
+                format!("{}°", wx::js_round(w.current.temp)),
+                w.city_desc(),
+                w.today_range(),
+            )
+        }
+    };
+    p.icon(s, icon, 24.0, 56.0, 30.0, TEXT);
+    let t_temp = Ts::new(24.0, WEIGHT_NORMAL, 24.0).ls(-0.8).tab();
+    p.text(s, 58.0, 59.0, &temp, &t_temp, TEXT);
+
+    let t_desc = Ts::new(11.0, WEIGHT_NORMAL, 14.85);
+    p.text_trim(s, 26.0, 86.5, 116.0, &desc, &t_desc, TEXT2);
+
+    let t_sub = Ts::new(10.5, WEIGHT_NORMAL, 13.65).tab();
+    p.text(s, 26.0, 103.34, &sub, &t_sub, TEXT3);
+
+    // 竖分隔线
+    p.fill_rect(s, 156.0, 58.0, 1.0, 56.49, black(0.07));
+
+    // 右侧时钟（右对齐到 346）
+    let t_clock = Ts::new(27.0, WEIGHT_MEDIUM, 27.0).ls(0.4).tab();
+    let time = format!("{:02}:{:02}:{:02}", ui.hms.0, ui.hms.1, ui.hms.2);
+    p.text_right(s, 346.0, 55.47, &time, &t_clock, TEXT);
+
+    let t_date = Ts::new(12.5, WEIGHT_SEMI, 16.25);
+    p.text_right(s, 346.0, 84.47, &ui.clock_date, &t_date, TEXT);
+
+    let t_csub = Ts::new(11.0, WEIGHT_NORMAL, 14.3);
+    p.text_right(s, 346.0, 102.22, &ui.clock_sub, &t_csub, TEXT3);
+}
+
+fn draw_calendar(p: &Painter, s: &DrawingSession, ui: &Ui) {
+    // 日历头部：年月按钮 + 导航
+    let head_y = 128.5f32;
+    let btn_top = head_y + 2.0; // 130.5
+    let t_ym = Ts::new(17.0, FontWeight(650), 0.0).ls(0.2);
+    let yw = p.text_width(&t_ym, &ui.year_label);
+    let mw = p.text_width(&t_ym, &ui.month_label);
+    // 年月按钮内容高度（行盒）
+    let ym_h = p.text_height(&t_ym);
+    let ym_ty = btn_top + (32.0 - ym_h) / 2.0;
+
+    let year_open = matches!(ui.picker, Some(Picker { kind: PickerKind::Year, .. }));
+    let month_open = matches!(ui.picker, Some(Picker { kind: PickerKind::Month, .. }));
+
+    // 年（x=16 起：cal-head 左边 14 + 内边距 2）
+    let ybtn_x = 16.0;
+    let ybtn_right = 22.0 + yw + 2.0 + 11.0 + 6.0;
+    ui.add_hot(Hot::YearBtn, ybtn_x, btn_top, ybtn_right - ybtn_x, 32.0);
+    let yh = if year_open { 0.0 } else { ui.ham(Hot::YearBtn) };
+    if year_open {
+        p.fill_rrect(s, ybtn_x, btn_top, ybtn_right - ybtn_x, 32.0, 8.0, ACCENT_SOFT);
+    } else if yh > 0.001 {
+        p.fill_rrect(s, ybtn_x, btn_top, ybtn_right - ybtn_x, 32.0, 8.0, black(0.05 * yh));
+    }
+    p.text(s, 22.0, ym_ty + 1.0, &ui.year_label, &t_ym, if year_open { ACCENT } else { TEXT });
+    let ychev_x = 22.0 + yw + 2.0;
+    if year_open {
+        p.icon_rotated(s, &icons::CHEV_DOWN, ychev_x + 5.5, btn_top + 16.0, 11.0, 180.0, ACCENT);
+    } else {
+        p.icon(s, &icons::CHEV_DOWN, ychev_x, btn_top + 10.5, 11.0, TEXT3);
+    }
+    // 月
+    let mbtn_x = ybtn_right + 1.0;
+    let mbtn_right = mbtn_x + 6.0 + mw + 2.0 + 11.0 + 6.0;
+    ui.add_hot(Hot::MonthBtn, mbtn_x, btn_top, mbtn_right - mbtn_x, 32.0);
+    let mh = if month_open { 0.0 } else { ui.ham(Hot::MonthBtn) };
+    if month_open {
+        p.fill_rrect(s, mbtn_x, btn_top, mbtn_right - mbtn_x, 32.0, 8.0, ACCENT_SOFT);
+    } else if mh > 0.001 {
+        p.fill_rrect(s, mbtn_x, btn_top, mbtn_right - mbtn_x, 32.0, 8.0, black(0.05 * mh));
+    }
+    p.text(s, mbtn_x + 6.0, ym_ty + 1.0, &ui.month_label, &t_ym, if month_open { ACCENT } else { TEXT });
+    let mchev_x = mbtn_x + 6.0 + mw + 2.0;
+    if month_open {
+        p.icon_rotated(s, &icons::CHEV_DOWN, mchev_x + 5.5, btn_top + 16.0, 11.0, 180.0, ACCENT);
+    } else {
+        p.icon(s, &icons::CHEV_DOWN, mchev_x, btn_top + 10.5, 11.0, TEXT3);
+    }
+
+    // 导航按钮：上一月 / 今天 / 下一月（按钮高 28，垂直居中于 32 高的行 → 上沿 +2）
+    let nt = btn_top;
+    let nb_y = nt + 2.0;
+    let prev_x = 247.0;
+    ui.add_hot(Hot::PrevBtn, prev_x, nb_y, 28.0, 28.0);
+    let phv = ui.ham(Hot::PrevBtn);
+    if phv > 0.001 {
+        p.fill_rrect(s, prev_x, nb_y, 28.0, 28.0, 8.0, black(0.06 * phv));
+    }
+    p.icon(s, &icons::CHEV_LEFT, prev_x + 6.0, nt + 8.0, 16.0, mix(TEXT2, TEXT, phv));
+
+    let t_today = Ts::new(12.5, WEIGHT_SEMI, 0.0);
+    let th = p.text_height(&t_today);
+    ui.add_hot(Hot::TodayBtn, 277.0, nb_y, 49.0, 28.0);
+    let thv = ui.ham(Hot::TodayBtn);
+    if thv > 0.001 {
+        p.fill_rrect(s, 277.0, nb_y, 49.0, 28.0, 8.0, mix(black(0.0), ACCENT_SOFT, thv));
+    }
+    p.text_center(s, 279.0 + 22.5, nt + (28.0 - th) / 2.0 + 2.5, "今天", &t_today, ACCENT);
+
+    ui.add_hot(Hot::NextBtn, 328.0, nb_y, 28.0, 28.0);
+    let nhv = ui.ham(Hot::NextBtn);
+    if nhv > 0.001 {
+        p.fill_rrect(s, 328.0, nb_y, 28.0, 28.0, 8.0, black(0.06 * nhv));
+    }
+    p.icon(s, &icons::CHEV_RIGHT, 328.0 + 6.0, nt + 8.0, 16.0, mix(TEXT2, TEXT, nhv));
+
+    // 星期表头
+    let col_w = 344.0 / 7.0;
+    let wd_y = head_y + 39.0; // 167.5
+    let t_wd = Ts::new(11.0, WEIGHT_NORMAL, 0.0).ls(0.5);
+    for (i, ch) in ["一", "二", "三", "四", "五", "六", "日"].iter().enumerate() {
+        let cx = 14.0 + col_w * (i as f32 + 0.5);
+        p.text_center(s, cx, wd_y + 1.0, ch, &t_wd, TEXT3);
+    }
+
+    // 月历网格
+    let grid_y = wd_y + 19.0; // 186.5
+    let row_h = 42.0f32;
+    let row_gap = 2.0f32;
+
+    let t_num = Ts::new(14.5, WEIGHT_MEDIUM, 14.5).ls(0.2).tab();
+    let t_num_bold = Ts::new(14.5, WEIGHT_SEMI, 14.5).ls(0.2).tab();
+    let t_sub = Ts::new(10.5, WEIGHT_NORMAL, 10.5).ls(-0.2);
+    let t_sub_bold = Ts::new(10.5, WEIGHT_SEMI, 10.5).ls(-0.2);
+    let t_tag = Ts::new(9.0, WEIGHT_BOLD, 9.0);
+
+    for (i, cell) in ui.cells.iter().enumerate() {
+        let col = (i % 7) as f32;
+        let row = (i / 7) as f32;
+        let x = 14.0 + col * col_w;
+        let y = grid_y + row * (row_h + row_gap);
+        let cw = col_w;
+
+        ui.add_hot(Hot::Cell(i), x, y, cw, row_h);
+        let hv = ui.ham(Hot::Cell(i));
+        if cell.today {
+            p.fill_rrect(s, x, y, cw, row_h, 8.0, mix(ACCENT, ACCENT_HOVER, hv));
+        } else if cell.selected {
+            p.fill_rrect(s, x, y, cw, row_h, 8.0, mix(ACCENT_SOFT, ColorF::from_rgb8(0xdd, 0xe9, 0xf7), hv));
+            p.inset_border(s, x, y, cw, row_h, 8.0, rgba(0, 103, 192, 0.42), 1.5);
+        } else if hv > 0.001 {
+            let a = if cell.out { 0.03 } else { 0.045 };
+            p.fill_rrect(s, x, y, cw, row_h, 8.0, black(a * hv));
+        }
+
+        // 数字
+        let num_color = if cell.today {
+            WHITE
+        } else if cell.selected {
+            ACCENT
+        } else if cell.out {
+            OUT_NUM
+        } else {
+            TEXT
+        };
+        let num_ts = if cell.today || cell.selected { &t_num_bold } else { &t_num };
+        p.text_center(s, x + cw / 2.0, y + 7.5, &cell.num, num_ts, num_color);
+
+        // 副标签
+        let sub_color: ColorF = if cell.today {
+            white(0.85)
+        } else if cell.out {
+            OUT_SUB
+        } else {
+            match cell.kind {
+                SubKind::Term => TERM,
+                SubKind::Fest => REST,
+                SubKind::Month => TEXT2,
+                SubKind::Normal => TEXT3,
+            }
+        };
+        let sub_ts = if !cell.out && cell.kind == SubKind::Month { &t_sub_bold } else { &t_sub };
+        p.text_center(s, x + cw / 2.0, y + 24.5, &cell.sub, sub_ts, sub_color);
+
+        // 休 / 班 角标
+        if let Some(rest) = cell.tag {
+            let mut color = if cell.today {
+                WHITE
+            } else if rest {
+                REST
+            } else {
+                WORK
+            };
+            // 跨月日期的角标降低不透明度，保持与本月日期的视觉层次
+            if cell.out {
+                color = ColorF::new(color.r, color.g, color.b, color.a * 0.55);
+            }
+            p.text_right(s, x + cw - 3.0, y + 4.0, if rest { "休" } else { "班" }, &t_tag, color);
+        }
+    }
+}
+
+fn draw_almanac(p: &Painter, s: &DrawingSession, ui: &Ui) {
+    // alIn 动画：opacity .35→1，translateY(3px)→0
+    let ae = ui.al_anim.eased(ui.now);
+    let cur_tf = s.transform();
+    let pa = p.alpha();
+    let al_ty = 3.0 * (1.0 - ae);
+    s.set_transform(&(Matrix3x2::translation(0.0, al_ty) * cur_tf));
+    p.set_alpha(pa * (0.35 + 0.65 * ae));
+    draw_almanac_inner(p, s, ui);
+    s.set_transform(&cur_tf);
+    p.set_alpha(pa);
+}
+
+const ALMANAC_TOP: f32 = 456.5;
+
+struct AlmanacMetrics {
+    left: f32,
+    right: f32,
+    head_y: f32,
+    head_h: f32,
+    gz_y: f32,
+    line1_y: f32,
+    line2_y: f32,
+    metas_y: f32,
+    card_h: f32,
+    v_x: f32,
+    key_w: f32,
+    key_h: f32,
+    chip_h: f32,
+    gap: f32,
+    yi_rows: Vec<Vec<(String, f32, bool)>>,
+    ji_rows: Vec<Vec<(String, f32, bool)>>,
+}
+
+fn almanac_metrics(p: &Painter, ui: &Ui) -> AlmanacMetrics {
+    let top = ALMANAC_TOP;
+    let cx = 14.0f32;
+    let cw = 344.0f32;
+    let pad_x = 12.0f32;
+    let left = cx + pad_x; // 26
+    let right = cx + cw - pad_x; // 346
+    let head_h = 18.84f32;
+    let head_y = top + 10.0;
+    let gz_y = head_y + head_h + 6.0;
+    let gz_h = 15.5f32;
+    let line1_y = gz_y + gz_h + 6.0;
+    let key_w = 21.0f32;
+    let key_h = 18.3f32;
+    let t_chip = Ts::new(11.5, WEIGHT_NORMAL, 15.525);
+    let t_more = Ts::new(11.5, WEIGHT_NORMAL, 15.525);
+    let chip_h = 17.525f32;
+    let v_x = left + key_w + 7.0; // 54
+    let v_w = right - v_x; // 292
+    let gap = 4.0f32;
+
+    let flow = |items: &[String], limit: usize| -> Vec<Vec<(String, f32, bool)>> {
+        // 返回每行的 (文本, 宽度, 是否省略号)
+        let mut rows: Vec<Vec<(String, f32, bool)>> = vec![Vec::new()];
+        let mut x = 0.0f32;
+        for it in items.iter().take(limit) {
+            let w = p.text_width(&t_chip, it) + 10.0;
+            if x > 0.0 && x + w > v_w {
+                rows.push(Vec::new());
+                x = 0.0;
+            }
+            rows.last_mut().unwrap().push((it.clone(), w, false));
+            x += w + gap;
+        }
+        if items.len() > limit {
+            let w = p.text_width(&t_more, "…");
+            if x > 0.0 && x + w > v_w {
+                rows.push(Vec::new());
+                x = 0.0;
+            }
+            rows.last_mut().unwrap().push(("…".to_string(), w, true));
+            let _ = x;
+        }
+        rows
+    };
+
+    let yi_rows = flow(&ui.al.yi, 10);
+    let ji_rows = flow(&ui.al.ji, 8);
+    let vh = |rows: &Vec<Vec<(String, f32, bool)>>| -> f32 {
+        rows.len() as f32 * chip_h + (rows.len() as f32 - 1.0).max(0.0) * gap
+    };
+    let yi_h = vh(&yi_rows);
+    let ji_h = vh(&ji_rows).max(19.0);
+
+    let line1_h = (1.0 + key_h).max(yi_h);
+    let line2_y = line1_y + line1_h + 6.0;
+    let line2_h = (1.0 + key_h).max(ji_h);
+    let metas_y = line2_y + line2_h + 8.0;
+    let metas_h = 1.0 + 7.0 + 3.0 * 15.95 + 2.0 * 3.0;
+    let card_h = (metas_y + metas_h + 9.0) - top;
+
+    AlmanacMetrics {
+        left,
+        right,
+        head_y,
+        head_h,
+        gz_y,
+        line1_y,
+        line2_y,
+        metas_y,
+        card_h,
+        v_x,
+        key_w,
+        key_h,
+        chip_h,
+        gap,
+        yi_rows,
+        ji_rows,
+    }
+}
+
+/// 当前选中日期的面板总高度（内容超出 668 时向下扩展）。
+pub fn panel_height(p: &Painter, ui: &Ui) -> f32 {
+    let m = almanac_metrics(p, ui);
+    (ALMANAC_TOP + m.card_h + 12.0).max(PANEL_H)
+}
+
+fn draw_almanac_inner(p: &Painter, s: &DrawingSession, ui: &Ui) {
+    let top = ALMANAC_TOP;
+    let cx = 14.0f32;
+    let cw = 344.0f32;
+    let m = almanac_metrics(p, ui);
+    let left = m.left;
+    let right = m.right;
+    let head_y = m.head_y;
+    let head_h = m.head_h;
+    let gz_y = m.gz_y;
+    let line1_y = m.line1_y;
+    let line2_y = m.line2_y;
+    let metas_y = m.metas_y;
+    let card_h = m.card_h;
+    let v_x = m.v_x;
+    let key_w = m.key_w;
+    let key_h = m.key_h;
+    let chip_h = m.chip_h;
+    let gap = m.gap;
+
+    let t_badge = Ts::new(10.5, WEIGHT_BOLD, 14.175).ls(1.5);
+    let badge_w = p.text_width(&t_badge, "黄历") + 6.5 + 5.0;
+    let badge_h = 2.0 + 14.175 + 2.0;
+
+    let t_title = Ts::new(12.0, WEIGHT_NORMAL, 0.0);
+    let t_zx = Ts::new(11.0, WEIGHT_SEMI, 14.85);
+    let zx_text = format!("{}", ui.al.zhi_xing);
+    let zx_w = p.text_width(&t_zx, &zx_text) + 14.0;
+    let zx_h = 2.0 + 14.85 + 2.0;
+    let t_gz = Ts::new(11.5, WEIGHT_NORMAL, 0.0).ls(0.1);
+    let t_key = Ts::new(11.0, WEIGHT_BOLD, 14.3);
+    let t_chip = Ts::new(11.5, WEIGHT_NORMAL, 15.525);
+    let t_more = Ts::new(11.5, WEIGHT_NORMAL, 15.525);
+    let t_meta = Ts::new(11.0, WEIGHT_NORMAL, 15.95);
+
+    // 卡片背景
+    p.fill_rect(s, cx, top + 1.0, cw, card_h, black(0.02));
+    p.fill_rrect(s, cx, top, cw, card_h, 11.0, WHITE);
+    p.inset_border(s, cx, top, cw, card_h, 11.0, black(0.06), 1.0);
+
+    // 黄历徽标
+    let badge_y = head_y + (head_h - badge_h) / 2.0;
+    p.fill_rrect_linear(
+        s,
+        left,
+        badge_y,
+        badge_w,
+        badge_h,
+        5.0,
+        135.0,
+        &[(0.0, AL_BADGE_A), (1.0, AL_BADGE_B)],
+    );
+    p.text(s, left + 6.5, badge_y + 2.25, "黄历", &t_badge, WHITE);
+
+    // 标题
+    let title_x = left + badge_w + 7.0;
+    let title_maxw = right - zx_w - 7.0 - title_x;
+    let title_h = p.text_height(&t_title);
+    p.text_trim(s, title_x, head_y + (head_h - title_h) / 2.0, title_maxw, &ui.al_title, &t_title, TEXT2);
+
+    // 执日标签
+    let zx_x = right - zx_w;
+    p.fill_rrect(s, zx_x, head_y, zx_w, zx_h, 5.0, AL_ZHIXING_BG);
+    p.text(s, zx_x + 7.0, head_y + 2.0, &zx_text, &t_zx, AL_ZHIXING_FG);
+
+    // 干支
+    p.text(s, left, gz_y + 0.9, &ui.al.gz, &t_gz, TEXT2);
+
+    // 宜 / 忌 行
+    let draw_line = |rows: &Vec<Vec<(String, f32, bool)>>, y: f32, key: &str, key_bg: ColorF, chip_bg: ColorF, chip_fg: ColorF| {
+        p.fill_rrect(s, left, y + 1.0, key_w, key_h, 5.0, key_bg);
+        let kh = p.text_height(&t_key);
+        p.text_center(s, left + key_w / 2.0, y + 1.0 + (key_h - kh) / 2.0 + 0.5, key, &t_key, WHITE);
+        for (ri, row) in rows.iter().enumerate() {
+            let mut x = v_x;
+            let ry = y + ri as f32 * (chip_h + gap);
+            for (text, w, more) in row {
+                if *more {
+                    p.text(s, x, ry + 1.0, text, &t_more, TEXT3);
+                } else {
+                    p.fill_rrect(s, x, ry, *w, chip_h, 4.0, chip_bg);
+                    p.text(s, x + 5.0, ry + 2.25, text, &t_chip, chip_fg);
+                }
+                x += w + gap;
+            }
+        }
+    };
+    draw_line(&m.yi_rows, line1_y, "宜", AL_YI_KEY, AL_YI_BG, AL_YI_FG);
+    draw_line(&m.ji_rows, line2_y, "忌", AL_JI_KEY, AL_JI_BG, AL_JI_FG);
+
+    // 虚线分隔
+    let mut dx = left;
+    while dx < right {
+        let w = 3.0f32.min(right - dx);
+        p.fill_rect(s, dx, metas_y, w, 1.0, black(0.10));
+        dx += 5.0;
+    }
+    // 三行元信息
+    let metas_text_y = metas_y + 8.0;
+    let metas = [&ui.al.meta1, &ui.al.meta2, &ui.al.meta3];
+    for (i, meta) in metas.iter().enumerate() {
+        let y = metas_text_y + i as f32 * (15.95 + 3.0);
+        p.text_trim(s, left, y, right - left, meta, &t_meta, TEXT3);
+    }
+    let _ = Vector2::new(0.0, 0.0);
+}
+
+fn draw_picker(p: &Painter, s: &DrawingSession, ui: &Ui, pk: &Picker) {
+    let x0 = 14.0f32;
+    let y0 = 166.5f32;
+    let w = 344.0f32;
+    let h = picker_h(pk.kind);
+    ui.add_hot(Hot::PickerBg, x0, y0, w, h);
+    // 阴影 + 白底 + 1px 描边
+    p.shadow_rrect(s, x0, y0, w, h, 12.0, 22.0, 10.0, rgba(10, 25, 50, 0.18));
+    p.fill_rrect(s, x0, y0, w, h, 12.0, WHITE);
+    p.inset_border(s, x0, y0, w, h, 12.0, black(0.07), 1.0);
+
+    let grid_x = x0 + 10.0;
+    let cell_w = (324.0 - 15.0) / 4.0; // 77.25
+    let cell_h = 36.0f32;
+    let gap = 5.0f32;
+
+    match pk.kind {
+        PickerKind::Year => {
+            // 头部：上一页 / 范围 / 下一页
+            ui.add_hot(Hot::PickerNav(-12), x0 + 12.0, y0 + 10.0, 28.0, 28.0);
+            let pl = ui.ham(Hot::PickerNav(-12));
+            if pl > 0.001 {
+                p.fill_rrect(s, x0 + 12.0, y0 + 10.0, 28.0, 28.0, 8.0, black(0.06 * pl));
+            }
+            p.icon(s, &icons::CHEV_LEFT, x0 + 19.0, y0 + 17.0, 14.0, mix(TEXT2, TEXT, pl));
+            ui.add_hot(Hot::PickerNav(12), x0 + 304.0, y0 + 10.0, 28.0, 28.0);
+            let pr = ui.ham(Hot::PickerNav(12));
+            if pr > 0.001 {
+                p.fill_rrect(s, x0 + 304.0, y0 + 10.0, 28.0, 28.0, 8.0, black(0.06 * pr));
+            }
+            p.icon(s, &icons::CHEV_RIGHT, x0 + 311.0, y0 + 17.0, 14.0, mix(TEXT2, TEXT, pr));
+            let t_range = Ts::new(13.0, FontWeight(650), 0.0).ls(0.2);
+            let label = format!("{} – {}", pk.base, pk.base + 11);
+            let th = p.text_height(&t_range);
+            p.text_center(s, x0 + 10.0 + 162.0, y0 + 10.0 + (28.0 - th) / 2.0 - 0.5, &label, &t_range, TEXT);
+
+            let t_cell = Ts::new(12.5, WEIGHT_NORMAL, 0.0).tab();
+            let t_cell_b = Ts::new(12.5, WEIGHT_SEMI, 0.0).tab();
+            for i in 0..12 {
+                let col = (i % 4) as f32;
+                let row = (i / 4) as f32;
+                let cx = grid_x + col * (cell_w + gap);
+                let cy = y0 + 46.0 + row * (cell_h + gap);
+                let y = pk.base + i;
+                let cur = y == ui.view_y;
+                ui.add_hot(Hot::PickerCell(i as usize), cx, cy, cell_w, cell_h);
+                let hv = ui.ham(Hot::PickerCell(i as usize));
+                if cur {
+                    p.fill_rrect(s, cx, cy, cell_w, cell_h, 8.0, mix(ACCENT, ACCENT_HOVER, hv));
+                } else {
+                    p.fill_rrect(s, cx, cy, cell_w, cell_h, 8.0, mix(PK_CELL_BG, ColorF::from_rgb8(0xe6, 0xef, 0xfa), hv));
+                }
+                let ts = if cur { &t_cell_b } else { &t_cell };
+                let th = p.text_height(ts);
+                p.text_center(s, cx + cell_w / 2.0, cy + (cell_h - th) / 2.0, &y.to_string(), ts, if cur { WHITE } else { mix(TEXT, ACCENT, hv) });
+            }
+        }
+        PickerKind::Month => {
+            let t_range = Ts::new(13.0, FontWeight(650), 0.0).ls(0.2);
+            p.text(s, x0 + 12.0, y0 + 11.0, &format!("{}年 · 选择月份", ui.view_y), &t_range, TEXT);
+
+            let t_cell = Ts::new(12.5, WEIGHT_NORMAL, 0.0).tab();
+            let t_cell_b = Ts::new(12.5, WEIGHT_SEMI, 0.0).tab();
+            for i in 0..12u32 {
+                let col = (i % 4) as f32;
+                let row = (i / 4) as f32;
+                let cx = grid_x + col * (cell_w + gap);
+                let cy = y0 + 35.5 + row * (cell_h + gap);
+                let cur = i + 1 == ui.view_m;
+                ui.add_hot(Hot::PickerCell(i as usize), cx, cy, cell_w, cell_h);
+                let hv = ui.ham(Hot::PickerCell(i as usize));
+                if cur {
+                    p.fill_rrect(s, cx, cy, cell_w, cell_h, 8.0, mix(ACCENT, ACCENT_HOVER, hv));
+                } else {
+                    p.fill_rrect(s, cx, cy, cell_w, cell_h, 8.0, mix(PK_CELL_BG, ColorF::from_rgb8(0xe6, 0xef, 0xfa), hv));
+                }
+                let ts = if cur { &t_cell_b } else { &t_cell };
+                let th = p.text_height(ts);
+                p.text_center(s, cx + cell_w / 2.0, cy + (cell_h - th) / 2.0, &format!("{}月", i + 1), ts, if cur { WHITE } else { mix(TEXT, ACCENT, hv) });
+            }
+        }
+    }
+}

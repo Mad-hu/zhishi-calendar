@@ -1,0 +1,29 @@
+[package]
+name = "zhishi-calendar"
+version = "1.0.0"
+edition = "2024"
+description = "知时日历：轻量的 Windows 桌面日历小工具（月历 / 农历 / 节假日 / 黄历 / 天气）"
+authors = ["Mad-hu"]
+license = "MIT"
+repository = "https://github.com/Mad-hu/zhishi-calendar"
+
+[features]
+default = []
+# 商店版（MSIX）：不注入任务栏时钟，纯托盘 + 日历面板
+store = []
+
+[dependencies]
+windows-window = "0.101"
+windows-canvas = { version = "0.101", features = ["system"] }
+windows-text = "0.101"
+windows-core = "0.101"
+tyme4rs = "1.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
