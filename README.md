@@ -4,6 +4,8 @@
 
 **Windows 10 / 11 x64 · Rust · 无广告 · 无账号 · 无统计 · MIT 开源**
 
+> 欢迎联系定制：功能、界面或同类型 Windows 桌面工具定制，联系方式见 [定制与合作](#定制与合作)。
+
 <p align="center">
   <img src="docs/screenshots/main.png" width="360" alt="知时日历主面板">
 </p>
@@ -99,6 +101,15 @@ docs/              README 截图与赞助二维码
 | `ZHISHI_CAPTURE=out.bmp` | 离屏渲染单帧到 BMP 后退出（不启动时钟线程） |
 | `ZHISHI_SCALE=2` | 截图缩放倍率（1–4） |
 | `ZHISHI_CLOCK_DLL=path.dll` | 指定时钟 DLL 路径 |
+
+## 定制与合作
+
+**欢迎联系定制**：需要为本工具增加功能、调整界面，或定制类似的 Windows 桌面小工具（任务栏常驻、桌面面板、企业内部效率工具等），都可以直接联系：
+
+- 邮件：[450287549@qq.com](mailto:450287549@qq.com)（请注明来意与大致需求）
+- Issue：[提交 Issue](https://github.com/Mad-hu/zhishi-calendar/issues)（适合通用需求与 bug 反馈）
+
+可承接方向举例：企业私有天气源 / 节假日表、界面与品牌配色、托盘与任务栏行为定制、开机自启与静默运行策略、内部系统集成等。
 
 ## 赞助支持
 
