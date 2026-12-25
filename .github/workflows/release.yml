@@ -1,0 +1,88 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布/重传的 tag（如 v1.1.0，需已存在）"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            zhishi-clock -> target
+            zhishi-calendar -> target
+
+      - name: Build clock DLL
+        working-directory: zhishi-clock
+        run: cargo build --release --locked
+
+      - name: Build calendar EXE
+        working-directory: zhishi-calendar
+        run: cargo build --release --locked
+
+      - name: Unit tests
+        working-directory: zhishi-calendar
+        run: cargo test --locked
+
+      - name: Render smoke test
+        run: python tools/smoke.py
+
+      - name: Ensure Inno Setup
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files\Inno Setup 7\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          )
+          if (-not ($candidates | Where-Object { Test-Path $_ })) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Package (zip + setup + sha256 + update.json)
+        run: python tools/package.py --skip-build
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: 知时日历 ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/ZhishiCalendar-${{ steps.ver.outputs.version }}-windows-x64.zip
+            dist/ZhishiCalendar-${{ steps.ver.outputs.version }}-Setup-x64.exe
+            dist/SHA256SUMS.txt
+            dist/update.json

@@ -12,7 +12,7 @@ use tyme4rs::tyme::Culture;
 // 公历日期
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Date {
     pub y: i32,
     pub m: u32,
@@ -118,6 +118,37 @@ const WORKDAY_ADJUST: [i32; 11] = [
     2027_01_31, 2027_02_14, 2027_05_08, 2027_09_26, 2027_10_09, // 2027
 ];
 
+/// 在线节假日数据（覆盖/补充内置表）：假期起止键值对 + 调休上班日键值。
+static ONLINE_REST: std::sync::OnceLock<std::sync::RwLock<Vec<(i32, i32)>>> = std::sync::OnceLock::new();
+static ONLINE_WORK: std::sync::OnceLock<std::sync::RwLock<Vec<i32>>> = std::sync::OnceLock::new();
+
+/// 应用在线拉取的节假日（传空切片即清除）。
+pub fn set_online_holidays(rest: &[(i32, i32)], work: &[i32]) {
+    let r = ONLINE_REST.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+    if let Ok(mut g) = r.write() {
+        *g = rest.to_vec();
+    }
+    let w = ONLINE_WORK.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+    if let Ok(mut g) = w.write() {
+        *g = work.to_vec();
+    }
+}
+
+/// 把 "YYYY-MM-DD" 解析成 y*10000+m*100+d；格式或日期非法返回 None。
+pub fn parse_day_key(s: &str) -> Option<i32> {
+    let b: Vec<&str> = s.split('-').collect();
+    if b.len() != 3 {
+        return None;
+    }
+    let y: i32 = b[0].parse().ok()?;
+    let m: u32 = b[1].parse().ok()?;
+    let d: u32 = b[2].parse().ok()?;
+    if !(1900..=2200).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
+        return None;
+    }
+    Some(y * 10000 + m as i32 * 100 + d as i32)
+}
+
 fn parse_key(s: &str) -> i32 {
     s.bytes()
         .filter(|b| *b != b'-')
@@ -127,17 +158,35 @@ fn parse_key(s: &str) -> i32 {
 pub fn is_rest(d: Date) -> bool {
     let k = d.key();
     let day = days_from_civil(d.y, d.m, d.d);
-    HOLIDAY_PLAN.iter().any(|(a, b, _)| {
+    let builtin = HOLIDAY_PLAN.iter().any(|(a, b, _)| {
         let (ay, am, ad) = parse_ymd(a);
         let (by, bm, bd) = parse_ymd(b);
         day >= days_from_civil(ay, am, ad) && day <= days_from_civil(by, bm, bd)
             && k >= parse_key(a)
             && k <= parse_key(b)
-    })
+    });
+    if builtin {
+        return true;
+    }
+    if let Some(r) = ONLINE_REST.get() {
+        if let Ok(g) = r.read() {
+            return g.iter().any(|(a, b)| k >= *a && k <= *b);
+        }
+    }
+    false
 }
 
 pub fn is_work_adjust(d: Date) -> bool {
-    WORKDAY_ADJUST.contains(&d.key())
+    let k = d.key();
+    if WORKDAY_ADJUST.contains(&k) {
+        return true;
+    }
+    if let Some(w) = ONLINE_WORK.get() {
+        if let Ok(g) = w.read() {
+            return g.contains(&k);
+        }
+    }
+    false
 }
 
 fn parse_ymd(s: &str) -> (i32, u32, u32) {

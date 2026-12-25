@@ -13,11 +13,14 @@ use windows_window::{Window, run_with};
 use zhishi_calendar::api;
 use zhishi_calendar::calendar::Date;
 use zhishi_calendar::gfx::Painter;
+use zhishi_calendar::holiday::{self, HolidayData};
 use zhishi_calendar::interact::{Act, Hot};
 use zhishi_calendar::store;
+use zhishi_calendar::theme;
 use zhishi_calendar::ui::{Ui, WxView};
 use zhishi_calendar::ui_settings::{SgItem, WxMode};
 use zhishi_calendar::ui_wx::WxTab;
+use zhishi_calendar::update::{self, UpdateEvent, UpdateUi};
 use zhishi_calendar::wx::WxData;
 
 const W: i32 = 372;
@@ -33,6 +36,8 @@ static SHOW_MSG: AtomicU32 = AtomicU32::new(0);
 const TOGGLE_MSG: u32 = 0x8006;
 /// 任务栏时钟右键后通知主窗口弹出菜单（由时钟 DLL 发送）。
 const CLOCK_MENU_MSG: u32 = 0x8008;
+/// 外部请求正常退出（安装包 / 更新助手通过 `zhishi-calendar.exe --exit` 触发）。
+const WM_APP_EXIT: u32 = 0x8009;
 
 /// 任务栏时钟屏幕热区 (left, top, right, bottom)，每 3 秒刷新；用于低级鼠标钩子拦截时钟点击。
 static CLOCK_RECT: [AtomicI32; 4] = [
@@ -83,6 +88,9 @@ enum NetMsg {
         seq: u64,
         res: Result<api::City, String>,
     },
+    Update(UpdateEvent),
+    /// 在线节假日拉取结果（成功时写缓存并刷新界面）
+    Holiday(Result<HolidayData, String>),
 }
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_TOPMOST: u32 = 0x0000_0008;
@@ -314,6 +322,18 @@ fn remove_tray_icon(hwnd: *mut c_void) {
     }
 }
 
+/// 主屏工作区（去掉任务栏）的逻辑高度（DIP）。
+fn work_area_h_logical(scale: f32) -> f32 {
+    let mut rc = WinRect::default();
+    unsafe { SystemParametersInfoW(0x0030 /*SPI_GETWORKAREA*/, 0, &mut rc as *mut WinRect as *mut c_void, 0) };
+    let h = (rc.bottom - rc.top) as f32 / scale.max(0.1);
+    if h > 100.0 {
+        h
+    } else {
+        1080.0
+    }
+}
+
 /// 让系统把本进程不常用的物理页换出（工作集裁剪）。
 fn trim_working_set() {
     unsafe {
@@ -392,17 +412,46 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
         .map(|v| v.clamp(1.0, 4.0))
         .unwrap_or(1.0);
     let state = std::env::var("ZHISHI_STATE").unwrap_or_default();
+    if let Ok(t) = std::env::var("ZHISHI_THEME") {
+        theme::apply_pref(&t);
+    }
     let device = GpuDevice::new_warp()?;
     let painter = Painter::new(&device);
     let (today, hms) = now_parts();
     let mut ui = Ui::new(today, hms);
     ui.hms = hms;
+    if let Ok(t) = std::env::var("ZHISHI_THEME") {
+        ui.theme = theme::theme_index(&t);
+    }
+    if std::env::var("ZHISHI_LAYOUT").as_deref() == Ok("landscape") {
+        ui.landscape = true;
+    }
     // 静态截图：跳过所有入场动画
     ui.pop = zhishi_calendar::anim::OneShot::done();
     ui.al_anim = zhishi_calendar::anim::OneShot::done();
     ui.picker_anim = zhishi_calendar::anim::OneShot::done();
     ui.settings_anim = zhishi_calendar::anim::OneShot::done();
     ui.now = 0.0;
+
+    // 截图/验收：ZHISHI_UPDATE=checking|uptodate|downloading|ready|failed 指定更新状态；
+    // about 页默认展示「已是最新版本」
+    match std::env::var("ZHISHI_UPDATE").ok().as_deref() {
+        Some("checking") => ui.update = UpdateUi::Checking,
+        Some("downloading") => ui.update = UpdateUi::Downloading { version: "1.2.0".into() },
+        Some("ready") => {
+            ui.update = UpdateUi::Ready {
+                version: "1.2.0".into(),
+                notes_url: zhishi_calendar::REPO_URL.into(),
+            }
+        }
+        Some("failed") => ui.update = UpdateUi::Failed { msg: "网络异常".into() },
+        Some("uptodate") => ui.update = UpdateUi::UpToDate,
+        _ => {
+            if state == "about" {
+                ui.update = UpdateUi::UpToDate;
+            }
+        }
+    }
 
     let with_wx = matches!(
         state.as_str(),
@@ -472,7 +521,7 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
         "wxc" => (236.0, 270.0),
         "wxw" => (452.0, 440.0),
         "wxw_h" => (452.0, 378.0),
-        _ => (W as f32, zhishi_calendar::ui::panel_height(&painter, &ui)),
+        _ => (ui.panel_w(), zhishi_calendar::ui::panel_height(&painter, &ui)),
     };
     let pw = dpi_pixels(lw as i32, scale) as u32;
     let ph = (lh * scale).round() as u32;
@@ -520,6 +569,8 @@ struct App {
     drag_win: (i32, i32),
     tracking: bool,
     timer_ms: i32,
+    /// 当前逻辑面板宽度（竖版 372 / 左右布局 744）
+    panel_w: f32,
     /// 当前逻辑面板高度（内容超出 668 时增长）
     panel_h: f32,
 
@@ -548,6 +599,14 @@ struct App {
     clock_detach: Option<ClockDetachFn>,
     clock_hook: isize,
     last_clock_check: f64,
+
+    /// 上次检查系统深浅色（跟随系统时周期刷新）
+    last_theme_check: Option<Instant>,
+
+    // 自动更新
+    update_zip: Option<(String, std::path::PathBuf)>,
+    update_started: bool,
+    stale_detach_tried: bool,
 }
 
 impl App {
@@ -585,7 +644,9 @@ impl App {
                     | Hot::StChip(_)
                     | Hot::SgItem(_)
                     | Hot::AutoStart
+                    | Hot::Theme(_)
                     | Hot::RepoLink
+                    | Hot::UpdateAction
                     | Hot::WxwLoc
                     | Hot::WxwClose
                     | Hot::WxwRefresh
@@ -609,9 +670,15 @@ impl App {
             _ => false,
         };
         if !same {
-            self.ui.wx = WxView::Loading {
-                city: city.name.clone(),
-            };
+            // 有本地缓存先展示缓存（秒开/离线可用），后台请求成功后替换
+            match api::cached_weather(&city) {
+                Some(w) => self.ui.wx = WxView::Ok(w),
+                None => {
+                    self.ui.wx = WxView::Loading {
+                        city: city.name.clone(),
+                    }
+                }
+            }
         }
         self.ui.city_name = city.name.clone();
         self.city = city.clone();
@@ -729,6 +796,104 @@ impl App {
                         }
                     }
                 }
+                NetMsg::Holiday(res) => {
+                    if let Ok(d) = res {
+                        holiday::store_online(&d);
+                        self.ui.rebuild();
+                    }
+                }
+                NetMsg::Update(ev) => match ev {
+                    UpdateEvent::Checking => {
+                        self.ui.update = UpdateUi::Checking;
+                    }
+                    UpdateEvent::UpToDate => {
+                        self.ui.update = UpdateUi::UpToDate;
+                        self.update_zip = None;
+                    }
+                    UpdateEvent::Downloading { version } => {
+                        self.ui.update = UpdateUi::Downloading { version };
+                    }
+                    UpdateEvent::Ready { version, notes_url, zip_path } => {
+                        self.ui.update = UpdateUi::Ready { version: version.clone(), notes_url };
+                        self.update_zip = Some((version, zip_path));
+                    }
+                    UpdateEvent::Failed { msg } => {
+                        self.ui.update = UpdateUi::Failed { msg };
+                    }
+                },
+            }
+        }
+    }
+
+    /// 在线拉取一次节假日数据（本地无缓存或未覆盖下一年时；失败静默回退内置数据）。
+    fn request_holiday_check(&mut self) {
+        let tx = self.tx.clone();
+        holiday::spawn_fetch(move |res| {
+            let _ = tx.send(NetMsg::Holiday(res));
+            wake_ui();
+        });
+    }
+
+    /// 启动后后台检查更新（商店版不检查，由商店负责更新）。
+    fn request_update_check(&mut self) {
+        if cfg!(feature = "store") {
+            return;
+        }
+        if self.update_started && matches!(self.ui.update, UpdateUi::Checking | UpdateUi::Downloading { .. } | UpdateUi::Ready { .. }) {
+            return;
+        }
+        self.update_started = true;
+        self.ui.update = UpdateUi::Checking;
+        let tx = self.tx.clone();
+        update::spawn_update_check(move |ev| {
+            let _ = tx.send(NetMsg::Update(ev));
+            wake_ui();
+        });
+    }
+
+    /// 点击「立即更新」：把当前 exe 复制为更新助手，助手等待本进程退出后替换文件并重启。
+    fn apply_update(&mut self) {
+        let Some((_, zip)) = self.update_zip.clone() else {
+            self.request_update_check();
+            return;
+        };
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(_) => {
+                self.ui.update = UpdateUi::Failed { msg: "无法定位程序路径".into() };
+                return;
+            }
+        };
+        let Some(target) = exe.parent() else {
+            return;
+        };
+        let dir = update::update_dir();
+        if std::fs::create_dir_all(&dir).is_err() {
+            self.ui.update = UpdateUi::Failed { msg: "无法创建更新目录".into() };
+            return;
+        }
+        let helper = dir.join("zhishi-updater.exe");
+        if std::fs::copy(&exe, &helper).is_err() {
+            self.ui.update = UpdateUi::Failed { msg: "无法准备更新程序".into() };
+            return;
+        }
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new(&helper);
+        cmd.arg("--apply-update")
+            .arg(&zip)
+            .arg(target)
+            .arg(std::process::id().to_string())
+            .creation_flags(0x0800_0000 /*CREATE_NO_WINDOW*/);
+        match cmd.spawn() {
+            Ok(_) => {
+                // 助手已启动：正常退出（恢复任务栏时钟、卸载钩子），由助手替换文件并重新拉起
+                self.stop_clock();
+                remove_tray_icon(self.hwnd);
+                windows_window::quit();
+                unsafe { DestroyWindow(self.hwnd) };
+            }
+            Err(_) => {
+                self.ui.update = UpdateUi::Failed { msg: "无法启动更新程序".into() };
             }
         }
     }
@@ -737,7 +902,7 @@ impl App {
     fn show_panel(&mut self) {
         let mut rc = WinRect::default();
         unsafe { SystemParametersInfoW(0x0030 /*SPI_GETWORKAREA*/, 0, &mut rc as *mut WinRect as *mut c_void, 0) };
-        let px_w = dpi_pixels(W, self.scale);
+        let px_w = dpi_pixels(self.panel_w.round() as i32, self.scale);
         let px_h = (self.panel_h * self.scale).round() as i32;
         let margin = (8.0 * self.scale).round() as i32;
         let x = (rc.right - px_w - margin).max(rc.left);
@@ -834,6 +999,20 @@ impl App {
                     store::save(&self.cfg);
                     store::set_auto_start(v);
                 }
+                Act::SetTheme(i) => {
+                    self.ui.theme = i;
+                    self.cfg.theme = theme::theme_pref(i).to_string();
+                    store::save(&self.cfg);
+                    theme::apply_pref(&self.cfg.theme);
+                }
+                Act::UpdateAction => {
+                    if matches!(self.ui.update, UpdateUi::Ready { .. }) && self.update_zip.is_some() {
+                        self.apply_update();
+                    } else {
+                        self.update_started = false;
+                        self.request_update_check();
+                    }
+                }
             }
         }
     }
@@ -873,6 +1052,12 @@ impl App {
             }
             let prop = wide16("ZhishiClockOn");
             if !GetPropW(clock, prop.as_ptr()).is_null() {
+                if self.clock_hook == 0 && self.clock_dll.is_null() && !self.stale_detach_tried {
+                    // 旧版本（1.0.0）被强制结束会留下已接管的标志：请残留 DLL 还原一次，稍后重试附着
+                    self.stale_detach_tried = true;
+                    self.last_clock_check = now - 2.4;
+                    PostMessageW(clock, 0x8007, 0, 0);
+                }
                 return;
             }
             if self.clock_dll.is_null() {
@@ -1182,6 +1367,15 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
         show_app_menu(app, hwnd);
         return Some(0);
     }
+    if msg == WM_APP_EXIT {
+        if let Ok(mut a) = app.try_borrow_mut() {
+            a.stop_clock();
+            remove_tray_icon(hwnd);
+            windows_window::quit();
+            unsafe { DestroyWindow(hwnd) };
+        }
+        return Some(0);
+    }
     match msg {
         WM_ACTIVATE => {
             if let Ok(mut a) = app.try_borrow_mut() {
@@ -1373,6 +1567,17 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
 }
 
 fn run() -> windows_canvas::Result<()> {
+    // `zhishi-calendar.exe --exit`：安装包 / 更新流程用来请正在运行的实例正常退出（还原时钟并卸载钩子）
+    if std::env::args().any(|a| a == "--exit") {
+        let title = wide16("知时日历");
+        let w = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if !w.is_null() {
+            unsafe { PostMessageW(w, WM_APP_EXIT, 0, 0) };
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        return Ok(());
+    }
+    update::cleanup_stale_files();
     let show_msg = unsafe { RegisterWindowMessageW(wide16("ZhishiCalendarShow").as_ptr()) };
     SHOW_MSG.store(show_msg, Ordering::Relaxed);
     // 单实例：已有实例则唤醒其显示并退出
@@ -1386,7 +1591,11 @@ fn run() -> windows_canvas::Result<()> {
     let sys_scale = dpi_scale(unsafe { GetDpiForSystem() });
     let t0 = Instant::now();
     let (today, hms) = now_parts();
+    // 节假日：先应用本地缓存（如有），缺失或未覆盖下一年时再后台拉取一次
+    let need_holiday = holiday::init(today.y);
     let mut ui = Ui::new(today, hms);
+    // 屏幕可用高度不足时默认使用左右布局（设置页打开时临时切回竖版）
+    ui.landscape = work_area_h_logical(sys_scale) < H as f32 + 24.0;
     let mut cfg = store::load();
     let mock_mode = std::env::var("ZHISHI_MOCK").is_ok();
     // 开机启动：默认开启，可在设置中关闭
@@ -1395,8 +1604,12 @@ fn run() -> windows_canvas::Result<()> {
         store::save(&cfg);
     }
     let auto_start = cfg.auto_start.unwrap_or(true);
-    store::set_auto_start(auto_start);
+    if std::env::var_os("ZHISHI_DATA").is_none() {
+        store::set_auto_start(auto_start);
+    }
     ui.auto_start = auto_start;
+    theme::apply_pref(&cfg.theme);
+    ui.theme = theme::theme_index(&cfg.theme);
     if mock_mode {
         // 验收/调试：用内置模拟数据展示完整天气 UI
         ui.wx = WxView::Ok(zhishi_calendar::wx::mock());
@@ -1425,6 +1638,7 @@ fn run() -> windows_canvas::Result<()> {
         drag_win: (0, 0),
         tracking: false,
         timer_ms: 0,
+        panel_w: W as f32,
         panel_h: H as f32,
         cfg,
         city: api::default_city(),
@@ -1446,6 +1660,10 @@ fn run() -> windows_canvas::Result<()> {
         clock_detach: None,
         clock_hook: 0,
         last_clock_check: -100.0,
+        last_theme_check: None,
+        update_zip: None,
+        update_started: false,
+        stale_detach_tried: false,
     }));
     let app_msg = app.clone();
     let window = Window::new("知时日历")
@@ -1495,6 +1713,13 @@ fn run() -> windows_canvas::Result<()> {
                 a.request_locate();
             }
         }
+        // 启动后后台检查更新（测试可用 ZHISHI_NO_UPDATE=1 关闭；商店版内部直接跳过）
+        if std::env::var("ZHISHI_NO_UPDATE").is_err() {
+            a.request_update_check();
+        }
+        if need_holiday && std::env::var("ZHISHI_NO_HOLIDAY").is_err() {
+            a.request_holiday_check();
+        }
     }
     // 默认走 WARP 软渲染（内存远低于硬件 D3D11）；ZHISHI_GPU=1 时启用硬件设备（调试用）。
     let device = if std::env::var("ZHISHI_GPU").is_ok() {
@@ -1504,12 +1729,13 @@ fn run() -> windows_canvas::Result<()> {
     };
     let painter = Painter::new(&device);
 
-    let init_h = {
+    let (init_w, init_h) = {
         let a = app.borrow();
-        zhishi_calendar::ui::panel_height(&painter, &a.ui)
+        (a.ui.panel_w(), zhishi_calendar::ui::panel_height(&painter, &a.ui))
     };
+    app.borrow_mut().panel_w = init_w;
     app.borrow_mut().panel_h = init_h;
-    let want_w = dpi_pixels(W, scale);
+    let want_w = dpi_pixels(init_w.round() as i32, scale);
     let want_h = (init_h * scale).round() as i32;
     let (cw, ch) = window.client_size();
     if (cw, ch) != (want_w, want_h) {
@@ -1562,13 +1788,15 @@ fn run() -> windows_canvas::Result<()> {
     }
 
     let app_draw = app.clone();
+    let mut caches_released = false;
     run_with(move || {
         // DPI 变化处理
         let dpi = unsafe { GetDpiForWindow(hwnd as *mut c_void) };
         if dpi != 0 && dpi != cur_dpi {
             let new_scale = dpi_scale(dpi);
+            let logical_w = app_draw.borrow().panel_w;
             let logical_h = app_draw.borrow().panel_h;
-            let (pw, ph) = (dpi_pixels(W, new_scale), (logical_h * new_scale).round() as i32);
+            let (pw, ph) = (dpi_pixels(logical_w.round() as i32, new_scale), (logical_h * new_scale).round() as i32);
             unsafe {
                 SetWindowPos(
                     hwnd as *mut c_void,
@@ -1583,19 +1811,30 @@ fn run() -> windows_canvas::Result<()> {
             if chain.resize(pw as u32, ph as u32).is_ok() {
                 chain.set_dpi(96.0 * new_scale, 96.0 * new_scale);
                 cur_dpi = dpi;
-                app_draw.borrow_mut().scale = scale;
+                app_draw.borrow_mut().scale = new_scale;
             }
         }
 
         let now = app_draw.borrow().now();
-        // 内容高度自适应：新高度沿底边向上扩展（弹窗从任务栏右下角弹出，底边固定）
-        let need_h = {
-            let a = app_draw.borrow();
-            zhishi_calendar::ui::panel_height(&painter, &a.ui)
-        };
-        if (need_h - app_draw.borrow().panel_h).abs() > 0.01 {
+        // 布局选择：可用高度不足时用左右布局；设置页等竖版页面打开时用竖版（天气弹窗在左右布局中居中显示）
+        {
             let mut a = app_draw.borrow_mut();
-            let px_w = dpi_pixels(W, a.scale);
+            let short = work_area_h_logical(a.scale) < H as f32 + 24.0;
+            let land = short && a.ui.settings.is_none();
+            if a.ui.landscape != land {
+                a.ui.landscape = land;
+                a.ui.pointer_leave();
+                a.ui.hover = None;
+            }
+        }
+        // 尺寸自适应：宽度随布局变化、高度随内容增长；以右下角为锚点（弹窗从任务栏右下角弹出）
+        let (need_w, need_h) = {
+            let a = app_draw.borrow();
+            (a.ui.panel_w(), zhishi_calendar::ui::panel_height(&painter, &a.ui))
+        };
+        if (need_w - app_draw.borrow().panel_w).abs() > 0.01 || (need_h - app_draw.borrow().panel_h).abs() > 0.01 {
+            let mut a = app_draw.borrow_mut();
+            let px_w = dpi_pixels(need_w.round() as i32, a.scale);
             let px_h = (need_h * a.scale).round() as i32;
             let mut rc = WinRect::default();
             unsafe { GetWindowRect(hwnd as *mut c_void, &mut rc) };
@@ -1603,7 +1842,7 @@ fn run() -> windows_canvas::Result<()> {
                 SetWindowPos(
                     hwnd as *mut c_void,
                     std::ptr::null_mut(),
-                    rc.left,
+                    rc.right - px_w,
                     rc.bottom - px_h,
                     px_w,
                     px_h,
@@ -1613,7 +1852,22 @@ fn run() -> windows_canvas::Result<()> {
             if chain.resize(px_w as u32, px_h as u32).is_ok() {
                 chain.set_dpi(96.0 * a.scale, 96.0 * a.scale);
             }
+            a.panel_w = need_w;
             a.panel_h = need_h;
+        }
+        // 面板隐藏一段时间后释放渲染缓存并裁剪工作集；重新显示时按需重建
+        {
+            let hidden = {
+                let a = app_draw.borrow();
+                !a.visible && a.last_hide.is_some_and(|t| t.elapsed().as_secs_f32() >= 20.0)
+            };
+            if !hidden {
+                caches_released = false;
+            } else if !caches_released {
+                painter.release_caches();
+                trim_working_set();
+                caches_released = true;
+            }
         }
         {
             let mut a = app_draw.borrow_mut();
@@ -1636,6 +1890,14 @@ fn run() -> windows_canvas::Result<()> {
             a.flush_acts();
             if now - a.last_clock_check >= 3.0 {
                 a.ensure_clock(now);
+            }
+            // 跟随系统外观：每 2 秒检查一次系统深浅色
+            if a.ui.theme == 0 && a.last_theme_check.is_none_or(|t| t.elapsed().as_secs() >= 2) {
+                a.last_theme_check = Some(Instant::now());
+                let dark = store::system_dark_theme();
+                if dark != theme::is_dark() {
+                    theme::set_dark(dark);
+                }
             }
             // 每 30 分钟自动刷新一次天气
             if !a.mock_mode
@@ -1664,6 +1926,10 @@ fn run() -> windows_canvas::Result<()> {
 }
 
 fn main() {
+    // 更新助手模式：`zhishi-calendar.exe --apply-update <zip> <target_dir> <pid>`
+    if let Some(code) = update::maybe_run_helper() {
+        std::process::exit(code);
+    }
     let result = if let Ok(path) = std::env::var("ZHISHI_CAPTURE") {
         capture(&path)
     } else {

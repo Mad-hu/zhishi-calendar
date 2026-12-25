@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            zhishi-clock -> target
+            zhishi-calendar -> target
+
+      - name: Build clock DLL
+        working-directory: zhishi-clock
+        run: cargo build --release --locked
+
+      - name: Build calendar EXE
+        working-directory: zhishi-calendar
+        run: cargo build --release --locked
+
+      - name: Unit tests
+        working-directory: zhishi-calendar
+        run: cargo test --locked
+
+      - name: Offscreen render smoke test
+        run: python tools/smoke.py

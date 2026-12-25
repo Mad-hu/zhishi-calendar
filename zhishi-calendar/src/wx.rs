@@ -111,7 +111,7 @@ pub fn fmt_uv(v: Option<f32>) -> String {
 
 pub const WEEK_S: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Current {
     pub temp: f32,
     pub apparent: f32,
@@ -122,7 +122,7 @@ pub struct Current {
     pub is_day: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Day {
     pub date: Date,
     pub code: i32,
@@ -135,7 +135,7 @@ pub struct Day {
     pub pop: Option<f32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Hour {
     pub hour: u32,
     pub temp: f32,
@@ -143,7 +143,7 @@ pub struct Hour {
     pub pop: Option<f32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WxData {
     pub city: String,
     pub current: Current,

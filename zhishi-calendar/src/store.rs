@@ -18,10 +18,17 @@ pub struct SavedConfig {
     /// 开机自动启动偏好；None = 尚未设置（按默认开启处理）
     #[serde(default)]
     pub auto_start: Option<bool>,
+    /// 外观："system"（默认，跟随系统）| "light" | "dark"
+    #[serde(default = "default_theme")]
+    pub theme: String,
 }
 
 fn default_mode() -> String {
     "auto".into()
+}
+
+fn default_theme() -> String {
+    "system".into()
 }
 
 impl Default for SavedConfig {
@@ -30,6 +37,7 @@ impl Default for SavedConfig {
             mode: default_mode(),
             city: None,
             auto_start: None,
+            theme: default_theme(),
         }
     }
 }
@@ -40,8 +48,23 @@ impl SavedConfig {
     }
 }
 
-fn dir() -> PathBuf {
+/// 配置目录：%APPDATA%\ZhishiCalendar；设置 ZHISHI_DATA 时改用它（测试实例与真实实例隔离）。
+pub fn dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("ZHISHI_DATA") {
+        return PathBuf::from(d);
+    }
     let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("ZhishiCalendar")
+}
+
+/// 缓存目录：%LOCALAPPDATA%\ZhishiCalendar（更新包、天气/节假日缓存）；设置 ZHISHI_DATA 时共用该目录。
+pub fn cache_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("ZHISHI_DATA") {
+        return PathBuf::from(d);
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("ZhishiCalendar")
@@ -126,4 +149,37 @@ pub fn set_auto_start(enabled: bool) -> bool {
     };
     unsafe { RegCloseKey(h) };
     ok
+}
+
+// ---------------------------------------------------------------------------
+// 系统深浅色：HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme
+// ---------------------------------------------------------------------------
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegQueryValueExW(
+        hkey: *mut c_void,
+        name: *const u16,
+        reserved: *mut u32,
+        ty: *mut u32,
+        data: *mut u8,
+        cb: *mut u32,
+    ) -> i32;
+}
+
+/// 系统（应用）是否处于深色模式；读不到时按浅色处理。
+pub fn system_dark_theme() -> bool {
+    let sub = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let mut h: *mut c_void = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER as *mut c_void, sub.as_ptr(), 0, 0x0001 /*KEY_QUERY_VALUE*/, &mut h) };
+    if rc != 0 || h.is_null() {
+        return false;
+    }
+    let name = wide("AppsUseLightTheme");
+    let mut ty: u32 = 0;
+    let mut val: u32 = 1;
+    let mut cb: u32 = 4;
+    let rc = unsafe { RegQueryValueExW(h, name.as_ptr(), std::ptr::null_mut(), &mut ty, &mut val as *mut u32 as *mut u8, &mut cb) };
+    unsafe { RegCloseKey(h) };
+    rc == 0 && ty == 4 /*REG_DWORD*/ && val == 0
 }

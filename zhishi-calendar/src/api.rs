@@ -190,6 +190,26 @@ pub fn parse_weather(raw: &[u8], city_name: &str) -> Result<WxData, String> {
 }
 
 pub fn fetch_weather(city: &City) -> Result<WxData, String> {
+    // 1) Open-Meteo（主源）
+    let primary = fetch_open_meteo(city);
+    if let Ok(w) = &primary {
+        save_cache(city, w);
+        return Ok(w.clone());
+    }
+    // 2) wttr.in（备用源，仅 3 天预报，逐小时由 3 小时间隔展开）
+    if let Ok(w) = fetch_wttr(city) {
+        save_cache(city, &w);
+        return Ok(w);
+    }
+    // 3) 本地缓存（离线兜底，标记为过期）
+    if let Some(mut w) = cached_weather(city) {
+        w.stale = true;
+        return Ok(w);
+    }
+    Err(primary.err().unwrap_or_else(|| "获取天气失败".to_string()))
+}
+
+fn fetch_open_meteo(city: &City) -> Result<WxData, String> {
     let path = format!(
         "/v1/forecast?latitude={:.4}&longitude={:.4}\
 &current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m,is_day\
@@ -199,6 +219,217 @@ pub fn fetch_weather(city: &City) -> Result<WxData, String> {
     );
     let raw = net::get_https("api.open-meteo.com", &path, 8000)?;
     parse_weather(&raw, &city.name)
+}
+
+// ---------------------------------------------------------------------------
+// 天气缓存（%LOCALAPPDATA%\ZhishiCalendar\wx\城市_经纬度.json）
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WxCache {
+    saved_at: u64,
+    data: WxData,
+}
+
+fn cache_file(city: &City) -> std::path::PathBuf {
+    let safe: String = city
+        .name
+        .chars()
+        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
+        .collect();
+    crate::store::cache_dir()
+        .join("wx")
+        .join(format!("{safe}_{:.2}_{:.2}.json", city.lat, city.lon))
+}
+
+fn save_cache(city: &City, data: &WxData) {
+    let f = cache_file(city);
+    if let Some(dir) = f.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let saved_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(b) = serde_json::to_vec(&WxCache { saved_at, data: data.clone() }) {
+        let _ = std::fs::write(f, b);
+    }
+}
+
+/// 读取上次成功获取的天气（不联网）；用于启动时秒开与离线兜底。
+pub fn cached_weather(city: &City) -> Option<WxData> {
+    let raw = std::fs::read(cache_file(city)).ok()?;
+    let mut c: WxCache = serde_json::from_slice(&raw).ok()?;
+    if c.saved_at == 0 {
+        return None;
+    }
+    c.data.stale = false;
+    Some(c.data)
+}
+
+// ---------------------------------------------------------------------------
+// 备用源：wttr.in（WWO 天气码 → WMO 码近似映射）
+// ---------------------------------------------------------------------------
+
+fn wwo_to_wmo(code: i32) -> i32 {
+    match code {
+        113 => 0,
+        116 => 2,
+        119 | 122 => 3,
+        143 | 248 | 260 => 45,
+        200 | 386 | 389 | 392 | 395 => 95,
+        179 | 227 | 230 | 317 | 320 | 323 | 326 | 329 | 332 | 335 | 338 | 362 | 365 | 368 | 371 | 374 | 377 => 73,
+        299 | 302 | 305 | 308 | 356 | 359 => 65,
+        176 | 185 | 263 | 266 | 281 | 284 | 293 | 296 | 311 | 314 | 353 => 61,
+        _ => 3,
+    }
+}
+
+fn wnum(v: &Value, k: &str) -> Option<f32> {
+    match v.get(k) {
+        Some(Value::String(s)) => s.trim().parse::<f32>().ok(),
+        Some(Value::Number(n)) => n.as_f64().map(|x| x as f32),
+        _ => None,
+    }
+}
+
+/// "07:12 AM" → 分钟数（0..1440）
+fn parse_ampm(s: &str) -> Option<u32> {
+    let mut it = s.trim().split_whitespace();
+    let hm = it.next()?;
+    let ap = it.next()?.to_ascii_uppercase();
+    let mut parts = hm.split(':');
+    let h: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let h = match ap.as_str() {
+        "AM" => {
+            if h == 12 {
+                0
+            } else {
+                h
+            }
+        }
+        "PM" => {
+            if h == 12 {
+                12
+            } else {
+                h + 12
+            }
+        }
+        _ => h,
+    };
+    Some((h * 60 + m) % 1440)
+}
+
+fn fmt_hm(mins: u32) -> String {
+    format!("{:02}:{:02}", (mins / 60) % 24, mins % 60)
+}
+
+fn fetch_wttr(city: &City) -> Result<WxData, String> {
+    let path = format!("/{:.4},{:.4}?format=j1", city.lat, city.lon);
+    let raw = net::get_https("wttr.in", &path, 8000)?;
+    parse_wttr(&raw, &city.name)
+}
+
+fn parse_wttr(raw: &[u8], city_name: &str) -> Result<WxData, String> {
+    let root: Value = serde_json::from_slice(raw).map_err(|_| "数据解析失败".to_string())?;
+    let cur = root
+        .get("current_condition")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .ok_or_else(|| "数据解析失败".to_string())?;
+    let days = root.get("weather").and_then(|v| v.as_array()).ok_or_else(|| "数据解析失败".to_string())?;
+    if days.is_empty() {
+        return Err("数据解析失败".into());
+    }
+
+    let d0 = &days[0];
+    let astro = d0.get("astronomy").and_then(|v| v.as_array()).and_then(|a| a.first());
+    let rise_s = astro.and_then(|a| a.get("sunrise")).and_then(|v| v.as_str()).unwrap_or("");
+    let set_s = astro.and_then(|a| a.get("sunset")).and_then(|v| v.as_str()).unwrap_or("");
+    let rise_m = parse_ampm(rise_s);
+    let set_m = parse_ampm(set_s);
+    let now_m = {
+        let hm = local_hm();
+        let mut p = hm.split(':');
+        let h: u32 = p.next().and_then(|s| s.parse().ok()).unwrap_or(12);
+        let m: u32 = p.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        h * 60 + m
+    };
+    let is_day = match (rise_m, set_m) {
+        (Some(r), Some(s)) => {
+            if r <= s {
+                now_m >= r && now_m < s
+            } else {
+                now_m >= r || now_m < s
+            }
+        }
+        _ => true,
+    };
+
+    let cur_code = wnum(cur, "weatherCode").unwrap_or(113.0) as i32;
+    let current = Current {
+        temp: wnum(cur, "temp_C").ok_or_else(|| "数据解析失败".to_string())?,
+        apparent: wnum(cur, "FeelsLikeC").unwrap_or(0.0),
+        humidity: wnum(cur, "humidity").unwrap_or(0.0),
+        code: wwo_to_wmo(cur_code),
+        wind_speed: wnum(cur, "windspeedKmph").unwrap_or(0.0),
+        wind_dir_deg: wnum(cur, "winddirDegree").unwrap_or(0.0),
+        is_day,
+    };
+
+    let mut daily = Vec::new();
+    let mut hourly: Vec<Hour> = Vec::new();
+    for (di, d) in days.iter().enumerate() {
+        let Some(date) = d.get("date").and_then(|v| v.as_str()).and_then(parse_iso_date) else { continue };
+        let ast = d.get("astronomy").and_then(|v| v.as_array()).and_then(|a| a.first());
+        let hm = |k: &str| -> String {
+            ast.and_then(|a| a.get(k)).and_then(|v| v.as_str()).and_then(parse_ampm).map(fmt_hm).unwrap_or_else(|| "—".into())
+        };
+        let hrs = d.get("hourly").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        // 取正午（1200）时段的天气码 / 降水概率 / 紫外线
+        let noon = hrs.get(4).or_else(|| hrs.last());
+        let noon_code = noon.and_then(|h| wnum(h, "weatherCode")).unwrap_or(cur_code as f32) as i32;
+        let pop = noon.and_then(|h| wnum(h, "chanceofrain"));
+        let uv = noon.and_then(|h| wnum(h, "uvIndex"));
+        daily.push(Day {
+            date,
+            code: wwo_to_wmo(noon_code),
+            tmax: wnum(d, "maxtempC").unwrap_or(0.0),
+            tmin: wnum(d, "mintempC").unwrap_or(0.0),
+            sunrise: hm("sunrise"),
+            sunset: hm("sunset"),
+            uv,
+            pop,
+        });
+        // 逐小时：wttr 每 3 小时一条，展开成每小时一条，保持界面按 3 小时步进的假设
+        if di < 2 {
+            for h in &hrs {
+                let hour = wnum(h, "time").unwrap_or(0.0) as u32 / 100;
+                let code = wwo_to_wmo(wnum(h, "weatherCode").unwrap_or(113.0) as i32);
+                let temp = wnum(h, "tempC").unwrap_or(0.0);
+                let hpop = wnum(h, "chanceofrain");
+                for k in 0..3u32 {
+                    hourly.push(Hour { hour: (hour + k).min(23), temp, code, pop: hpop });
+                }
+            }
+        }
+    }
+    if daily.is_empty() {
+        return Err("数据解析失败".into());
+    }
+    let now_hour = (now_m / 60).min(23) as usize;
+    let hourly_start = now_hour.min(hourly.len().saturating_sub(1));
+
+    Ok(WxData {
+        city: city_name.to_string(),
+        current,
+        daily,
+        hourly,
+        hourly_start,
+        updated: local_hm(),
+        stale: false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -296,4 +527,107 @@ pub fn geolocate() -> Result<City, String> {
         }
     }
     Err("定位失败".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ampm_times() {
+        assert_eq!(parse_ampm("12:00 AM"), Some(0));
+        assert_eq!(parse_ampm("12:30 PM"), Some(12 * 60 + 30));
+        assert_eq!(parse_ampm("7:05 PM"), Some(19 * 60 + 5));
+        assert_eq!(parse_ampm("07:12 AM"), Some(7 * 60 + 12));
+        assert_eq!(parse_ampm("bad"), None);
+        assert_eq!(fmt_hm(0), "00:00");
+        assert_eq!(fmt_hm(19 * 60 + 5), "19:05");
+        assert_eq!(fmt_hm(24 * 60), "00:00");
+    }
+
+    #[test]
+    fn wwo_codes_map_to_wmo_groups() {
+        assert_eq!(wwo_to_wmo(113), 0); // 晴
+        assert_eq!(wwo_to_wmo(119), 3); // 阴
+        assert_eq!(wwo_to_wmo(143), 45); // 雾
+        assert_eq!(wwo_to_wmo(200), 95); // 雷
+        assert_eq!(wwo_to_wmo(302), 65); // 大雨
+        assert_eq!(wwo_to_wmo(296), 61); // 小雨
+        assert_eq!(wwo_to_wmo(326), 73); // 雪
+        assert_eq!(wwo_to_wmo(999), 3); // 未知兜底
+    }
+
+    fn sample_wttr() -> Vec<u8> {
+        let mut hourly = String::new();
+        for (i, t) in ["0", "300", "600", "900", "1200", "1500", "1800", "2100"].iter().enumerate() {
+            if i > 0 {
+                hourly.push(',');
+            }
+            hourly.push_str(&format!(
+                r#"{{"time":"{t}","tempC":"{}","weatherCode":"296","chanceofrain":"{}","uvIndex":"3"}}"#,
+                10 + i as i32,
+                i * 10
+            ));
+        }
+        let day = |d: &str, hi: i32, lo: i32| {
+            format!(
+                r#"{{"date":"{d}","maxtempC":"{hi}","mintempC":"{lo}","astronomy":[{{"sunrise":"07:12 AM","sunset":"05:30 PM"}}],"hourly":[{hourly}]}}"#
+            )
+        };
+        let s = format!(
+            r#"{{"current_condition":[{{"temp_C":"8","FeelsLikeC":"6","humidity":"45","weatherCode":"116","windspeedKmph":"12","winddirDegree":"180"}}],"weather":[{},{}]}}"#,
+            day("2026-12-25", 10, 0),
+            day("2026-12-26", 12, -2)
+        );
+        s.into_bytes()
+    }
+
+    #[test]
+    fn wttr_parses_days_and_hours() {
+        let w = parse_wttr(&sample_wttr(), "北京").expect("wttr 解析");
+        assert_eq!(w.city, "北京");
+        assert_eq!(w.current.temp, 8.0);
+        assert_eq!(w.current.apparent, 6.0);
+        assert_eq!(w.current.code, 2); // 116 → 多云
+        assert_eq!(w.current.humidity, 45.0);
+        assert_eq!(w.daily.len(), 2);
+        assert_eq!(w.daily[0].date, Date::new(2026, 12, 25));
+        assert_eq!(w.daily[0].tmax, 10.0);
+        assert_eq!(w.daily[0].tmin, 0.0);
+        assert_eq!(w.daily[0].sunrise, "07:12");
+        assert_eq!(w.daily[0].sunset, "17:30");
+        assert_eq!(w.daily[0].code, 61); // 正午时段 296 → 小雨
+        assert_eq!(w.daily[0].pop, Some(40.0));
+        // 2 天 × 8 条 × 3 小时展开
+        assert_eq!(w.hourly.len(), 48);
+        assert_eq!(w.hourly[0].hour, 0);
+        assert_eq!(w.hourly[2].hour, 2);
+        assert_eq!(w.hourly[3].hour, 3);
+        assert_eq!(w.hourly[1].temp, 10.0);
+        assert!(w.hourly_start < w.hourly.len());
+        assert!(!w.stale);
+        assert!(parse_wttr(b"{}", "x").is_err());
+    }
+
+    #[test]
+    fn open_meteo_parse_marks_fresh() {
+        let raw = br#"{
+            "current":{"time":"2026-12-25T09:00","temperature_2m":1.5,"apparent_temperature":-1.0,
+                "relative_humidity_2m":40,"weather_code":3,"wind_speed_10m":5.0,"wind_direction_10m":90,"is_day":1},
+            "daily":{"time":["2026-12-25","2026-12-26"],"weather_code":[3,0],
+                "temperature_2m_max":[3.0,5.0],"temperature_2m_min":[-5.0,-4.0],
+                "sunrise":["2026-12-25T07:33","2026-12-26T07:33"],"sunset":["2026-12-25T16:58","2026-12-26T16:58"],
+                "uv_index_max":[1.0,2.0],"precipitation_probability_max":[10,0]},
+            "hourly":{"time":["2026-12-25T00:00","2026-12-25T09:00","2026-12-25T10:00"],
+                "temperature_2m":[0.0,1.5,2.0],"weather_code":[0,3,3],"precipitation_probability":[0,5,5]}
+        }"#;
+        let w = parse_weather(raw, "北京").expect("open-meteo 解析");
+        assert_eq!(w.current.temp, 1.5);
+        assert_eq!(w.daily.len(), 2);
+        assert_eq!(w.daily[0].sunrise, "07:33");
+        assert_eq!(w.hourly.len(), 3);
+        assert_eq!(w.hourly_start, 1); // 从 09:00 起
+        assert!(!w.stale);
+        assert!(parse_weather(b"{}", "x").is_err());
+    }
 }

@@ -257,6 +257,15 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// 释放字体排版 / 图标几何缓存（面板长期隐藏时调用以降低常驻内存；再次绘制时自动重建）。
+    pub fn release_caches(&self) {
+        self.fonts.map.borrow_mut().clear();
+        self.fonts.natural.borrow_mut().clear();
+        self.fonts.layouts.borrow_mut().clear();
+        self.fonts.chars.borrow_mut().clear();
+        self.icon_cache.borrow_mut().clear();
+    }
+
     /// 设置全局透明度乘数（0..=1）。
     pub fn set_alpha(&self, a: f32) {
         self.alpha.set(a.clamp(0.0, 1.0));

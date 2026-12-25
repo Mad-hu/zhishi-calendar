@@ -1,4 +1,5 @@
 //! 最小 WinHTTP GET 封装：同步、带超时、支持 HTTPS（走系统 TLS / 自动代理）。
+//! 支持跟随 HTTPS 重定向（GitHub Releases 下载会 302 到 objects.githubusercontent.com）。
 
 use std::ffi::c_void;
 
@@ -52,34 +53,94 @@ unsafe extern "system" {
 const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
 const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+const WINHTTP_QUERY_LOCATION: u32 = 33;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const ERROR_WINHTTP_TIMEOUT: u32 = 12002;
+const MAX_REDIRECTS: usize = 6;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// HTTPS GET，返回响应体字节。错误串直接是可展示给用户的中文提示。
+fn agent() -> Vec<u16> {
+    wide(concat!("ZhishiCalendar/", env!("CARGO_PKG_VERSION")))
+}
+
+/// 兼容旧调用：直接给 host + path 的 HTTPS GET，错误串保持天气模块的中文提示。
 pub fn get_https(host: &str, path: &str, timeout_ms: i32) -> Result<Vec<u8>, String> {
-    unsafe {
-        let agent = wide("ZhishiCalendar/1.0");
-        let session = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0);
-        if session.is_null() {
-            return Err("网络异常，未能获取天气".into());
+    let url = format!("https://{host}{path}");
+    match get_raw(&url, timeout_ms, 4 * 1024 * 1024, "ZhishiCalendar/1.0", 0) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if e == "timeout" {
+                Err("请求超时".into())
+            } else if e.starts_with("HTTP ") || e == "redirect" || e == "bad-url" {
+                Err(e)
+            } else {
+                Err("网络异常，未能获取天气".into())
+            }
         }
-        let r = get_inner(session, host, path, timeout_ms);
+    }
+}
+
+/// 通用 HTTPS GET（跟随重定向），错误串为简短中文或 "HTTP <code>"。
+pub fn get_url(url: &str, timeout_ms: i32, max_bytes: usize) -> Result<Vec<u8>, String> {
+    match get_raw(url, timeout_ms, max_bytes, &String::from_utf16_lossy(&agent()[..agent().len() - 1]), 0) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if e == "timeout" {
+                Err("请求超时".into())
+            } else if e == "redirect" {
+                Err("重定向过多".into())
+            } else if e == "bad-url" {
+                Err("地址无效".into())
+            } else if e.starts_with("HTTP ") {
+                Err(e)
+            } else {
+                Err("网络异常".into())
+            }
+        }
+    }
+}
+
+fn get_raw(url: &str, timeout_ms: i32, max_bytes: usize, user_agent: &str, depth: usize) -> Result<Vec<u8>, String> {
+    if depth > MAX_REDIRECTS {
+        return Err("redirect".into());
+    }
+    let rest = url.strip_prefix("https://").ok_or_else(|| "bad-url".to_string())?;
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if host.is_empty() {
+        return Err("bad-url".into());
+    }
+    unsafe {
+        let ag = wide(user_agent);
+        let session = WinHttpOpen(ag.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0);
+        if session.is_null() {
+            return Err("net".into());
+        }
+        let r = get_inner(session, host, path, timeout_ms, max_bytes, depth);
         WinHttpCloseHandle(session);
         r
     }
 }
 
-unsafe fn get_inner(session: *mut c_void, host: &str, path: &str, timeout_ms: i32) -> Result<Vec<u8>, String> {
+unsafe fn get_inner(
+    session: *mut c_void,
+    host: &str,
+    path: &str,
+    timeout_ms: i32,
+    max_bytes: usize,
+    depth: usize,
+) -> Result<Vec<u8>, String> {
     unsafe {
         WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
         let host_w = wide(host);
         let connect = WinHttpConnect(session, host_w.as_ptr(), 443, 0);
         if connect.is_null() {
-            return Err("网络异常，未能获取天气".into());
+            return Err("net".into());
         }
         let r = (|| -> Result<Vec<u8>, String> {
             let verb = wide("GET");
@@ -94,7 +155,7 @@ unsafe fn get_inner(session: *mut c_void, host: &str, path: &str, timeout_ms: i3
                 WINHTTP_FLAG_SECURE,
             );
             if request.is_null() {
-                return Err("网络异常，未能获取天气".into());
+                return Err("net".into());
             }
             let res = (|| -> Result<Vec<u8>, String> {
                 if WinHttpSendRequest(request, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) == 0 {
@@ -113,6 +174,16 @@ unsafe fn get_inner(session: *mut c_void, host: &str, path: &str, timeout_ms: i3
                     &mut len,
                     std::ptr::null_mut(),
                 );
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    let loc = query_location(request);
+                    if loc.is_empty() {
+                        return Err(format!("HTTP {status}"));
+                    }
+                    if loc.starts_with('/') {
+                        return get_raw(&format!("https://{host}{loc}"), timeout_ms, max_bytes, "ZhishiCalendar", depth + 1);
+                    }
+                    return get_raw(&loc, timeout_ms, max_bytes, "ZhishiCalendar", depth + 1);
+                }
                 if status != 200 {
                     return Err(format!("HTTP {status}"));
                 }
@@ -121,14 +192,14 @@ unsafe fn get_inner(session: *mut c_void, host: &str, path: &str, timeout_ms: i3
                 loop {
                     let mut n: u32 = 0;
                     if WinHttpReadData(request, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut n) == 0 {
-                        return Err("网络异常，未能获取天气".into());
+                        return Err(send_err());
                     }
                     if n == 0 {
                         break;
                     }
                     out.extend_from_slice(&buf[..n as usize]);
-                    if out.len() > 4 * 1024 * 1024 {
-                        break;
+                    if out.len() > max_bytes {
+                        return Err("too-large".into());
                     }
                 }
                 Ok(out)
@@ -141,11 +212,32 @@ unsafe fn get_inner(session: *mut c_void, host: &str, path: &str, timeout_ms: i3
     }
 }
 
+unsafe fn query_location(request: *mut c_void) -> String {
+    unsafe {
+        let mut buf = [0u16; 1024];
+        let mut len = (buf.len() * 2) as u32;
+        let ok = WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_LOCATION,
+            std::ptr::null(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+        );
+        if ok == 0 {
+            return String::new();
+        }
+        let n = ((len as usize) / 2).min(buf.len());
+        let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+        String::from_utf16_lossy(&buf[..end])
+    }
+}
+
 fn send_err() -> String {
     let e = unsafe { GetLastError() };
     if e == ERROR_WINHTTP_TIMEOUT {
-        "请求超时".into()
+        "timeout".into()
     } else {
-        "网络异常，未能获取天气".into()
+        "net".into()
     }
 }

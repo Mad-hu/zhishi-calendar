@@ -43,6 +43,10 @@ pub enum Hot {
     AutoStart,
     /// 关于页的「项目主页」卡片（跳转仓库）
     RepoLink,
+    /// 关于页「软件更新」行：立即更新 / 检查更新
+    UpdateAction,
+    /// 外观选择（0=跟随系统 1=浅色 2=深色）
+    Theme(u8),
 }
 
 /// 需要宿主（窗口 / 网络 / 持久化）处理的动作。
@@ -65,6 +69,10 @@ pub enum Act {
     SetAutoStart(bool),
     /// 用系统默认浏览器打开项目仓库
     OpenRepo,
+    /// 软件更新：已就绪则立即更新，否则重新检查
+    UpdateAction,
+    /// 切换外观（0=跟随系统 1=浅色 2=深色）
+    SetTheme(u8),
 }
 
 impl Ui {
@@ -74,7 +82,8 @@ impl Ui {
 
     /// 绘制时登记一个可交互区域（后登记的层级更高）。
     pub fn add_hot(&self, h: Hot, x: f32, y: f32, w: f32, hgt: f32) {
-        self.hots.borrow_mut().push((h, Rect::from_xywh(x, y, w, hgt)));
+        let (ox, oy) = self.hot_off.get();
+        self.hots.borrow_mut().push((h, Rect::from_xywh(x + ox, y + oy, w, hgt)));
     }
 
     pub fn clear_hots(&self) {
@@ -302,6 +311,13 @@ impl Ui {
                 }
             }
             Hot::RepoLink => self.acts.push(Act::OpenRepo),
+            Hot::UpdateAction => self.acts.push(Act::UpdateAction),
+            Hot::Theme(i) => {
+                if self.theme != i {
+                    self.theme = i;
+                    self.acts.push(Act::SetTheme(i));
+                }
+            }
         }
 
         // 2) 点击日历头部以外区域 → 收起年月选择器
