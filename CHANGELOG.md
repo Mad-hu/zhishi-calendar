@@ -2,6 +2,12 @@
 
 本文件记录知时日历各版本的主要变更。
 
+## [1.1.1] - 2026-12-25
+
+### 修复
+
+- **任务栏时钟自定义星期（两行样式）不显示**：若上一次进程被强制结束（安装/卸载、任务管理器、更新替换等），任务栏时钟窗口上会残留「已接管」标志；新进程误以为自己已附着而不再加载时钟模块，导致时钟一直显示 Windows 原生样式（无星期）。现在会先请仍驻留的旧模块还原，多次无效则直接清除残留标志并重新接管，时钟恢复为「HH:MM 星期X / YYYY-MM-DD」两行样式。
+
 ## [1.1.0] - 2026-12-25
 
 ### 新增
@@ -34,3 +40,4 @@
 
 [1.1.0]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.0.0
+[1.1.1]: https://github.com/Mad-hu/zhishi-calendar/releases/tag/v1.1.1

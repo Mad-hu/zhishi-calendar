@@ -1,6 +1,6 @@
 //! 设置覆盖层：常规设置（自动定位 / 指定城市 + 搜索建议）与关于页。
 
-use windows_canvas::{ColorF, DrawingSession, Matrix3x2, Vector2};
+use windows_canvas::{DrawingSession, Matrix3x2, Vector2};
 
 use crate::gfx::{fw, Painter, Ts, W_BOLD, W_NORMAL, W_SEMI};
 use crate::icons;

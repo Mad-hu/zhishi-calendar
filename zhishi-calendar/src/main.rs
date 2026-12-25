@@ -188,6 +188,7 @@ unsafe extern "system" {
     fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
     fn FindWindowExW(parent: *mut c_void, after: *mut c_void, class: *const u16, title: *const u16) -> *mut c_void;
     fn GetPropW(hwnd: *mut c_void, name: *const u16) -> *mut c_void;
+    fn RemovePropW(hwnd: *mut c_void, name: *const u16) -> *mut c_void;
     fn GetForegroundWindow() -> *mut c_void;
     fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
     fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
@@ -606,7 +607,8 @@ struct App {
     // 自动更新
     update_zip: Option<(String, std::path::PathBuf)>,
     update_started: bool,
-    stale_detach_tried: bool,
+    /// 残留「已接管」属性的清理重试次数（先等旧 DLL 自行还原，多次无效后直接清属性）
+    stale_detach_tries: u8,
 }
 
 impl App {
@@ -1052,13 +1054,23 @@ impl App {
             }
             let prop = wide16("ZhishiClockOn");
             if !GetPropW(clock, prop.as_ptr()).is_null() {
-                if self.clock_hook == 0 && self.clock_dll.is_null() && !self.stale_detach_tried {
-                    // 旧版本（1.0.0）被强制结束会留下已接管的标志：请残留 DLL 还原一次，稍后重试附着
-                    self.stale_detach_tried = true;
-                    self.last_clock_check = now - 2.4;
-                    PostMessageW(clock, 0x8007, 0, 0);
+                if self.clock_hook != 0 {
+                    // 本实例已接管
+                    return;
                 }
-                return;
+                // 属性还在但本实例未接管：多为上次进程被强杀（安装/更新/任务管理器）留下的残留标志。
+                // 先请可能仍驻留的旧 DLL 自行还原（0x8007 同步处理完会清掉属性）；若旧 DLL 已不在、
+                // 消息没人处理，重试两次后直接移除残留属性并继续附着，否则会被误判为已接管而永不恢复。
+                if self.stale_detach_tries < 2 {
+                    self.stale_detach_tries += 1;
+                    self.last_clock_check = now - 2.4; // 约 0.6s 后重试
+                    PostMessageW(clock, 0x8007, 0, 0);
+                    return;
+                }
+                RemovePropW(clock, prop.as_ptr());
+                self.stale_detach_tries = 0;
+            } else {
+                self.stale_detach_tries = 0;
             }
             if self.clock_dll.is_null() {
                 let dll_name = std::env::var("ZHISHI_CLOCK_DLL").unwrap_or_else(|_| "zhishi_clock.dll".into());
@@ -1663,7 +1675,7 @@ fn run() -> windows_canvas::Result<()> {
         last_theme_check: None,
         update_zip: None,
         update_started: false,
-        stale_detach_tried: false,
+        stale_detach_tries: 0,
     }));
     let app_msg = app.clone();
     let window = Window::new("知时日历")
