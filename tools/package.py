@@ -28,6 +28,11 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# CI（Windows 英语环境）下控制台默认 cp1252，统一改用 UTF-8 输出中文
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
 DIST = ROOT / "dist"
 STAGE_ROOT = DIST / "stage"
 STAGE = STAGE_ROOT / "ZhishiCalendar"

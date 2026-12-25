@@ -57,6 +57,8 @@ jobs:
         run: cargo test --locked
 
       - name: Render smoke test
+        env:
+          PYTHONIOENCODING: utf-8
         run: python tools/smoke.py
 
       - name: Ensure Inno Setup
@@ -72,6 +74,8 @@ jobs:
           }
 
       - name: Package (zip + setup + sha256 + update.json)
+        env:
+          PYTHONIOENCODING: utf-8
         run: python tools/package.py --skip-build
 
       - name: Publish GitHub Release

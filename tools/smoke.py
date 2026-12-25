@@ -19,6 +19,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# CI（Windows 英语环境）下控制台默认 cp1252，统一改用 UTF-8 输出中文
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
+
 # (state, update 状态, 描述, 额外环境变量)
 CASES = [
     ("ok", None, "主面板 + 天气", {}),
