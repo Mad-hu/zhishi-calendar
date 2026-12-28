@@ -185,7 +185,16 @@ def _probe_native_input() -> bool:
         return False
 
 
-NATIVE_INPUT = _probe_native_input()
+def _resolve_input_mode() -> bool:
+    override = os.environ.get("ZHISHI_E2E_INPUT", "auto").strip().lower()
+    if override in ("sendinput", "native"):
+        return True
+    if override in ("window_messages", "postmessage"):
+        return False
+    return _probe_native_input()
+
+
+NATIVE_INPUT = _resolve_input_mode()
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -201,8 +210,11 @@ user32.SendInput.restype = wintypes.UINT
 
 
 def _send_mouse(flags: int, dx: int = 0, dy: int = 0) -> None:
-    arr = (_INPUT * 1)()(_INPUT(0, _MOUSEINPUT(dx, dy, 0, flags, 0, None)))
-    user32.SendInput(1, arr, ctypes.sizeof(_INPUT))
+    arr = (_INPUT * 1)(_INPUT(0, _MOUSEINPUT(dx, dy, 0, flags, 0, None)))
+    sent = user32.SendInput(1, arr, ctypes.sizeof(_INPUT))
+    if sent != 1:
+        err = kernel32.GetLastError()
+        raise RuntimeError(f"SendInput 失败：sent={sent}, GetLastError={err}, flags={flags:#x}")
 
 
 def real_click_screen(sx: int, sy: int, times: int = 1) -> None:
@@ -721,11 +733,16 @@ def run_suite(report_path: Path, keep: bool = False) -> dict:
         inst._raw_click_hot("ev::Add", "ev", None)
         time.sleep(0.25)
         assert inst.ev_hwnd() and user32.IsWindow(inst.ev_hwnd())
+        # 真实鼠标点击标题输入框热区，确保系统键盘焦点落在标题字段（不依赖默认焦点假设）
+        inst.wait_until(lambda st: bool(inst.find_hot("ev::Field(Title)", st)), desc="标题输入框热区就绪")
+        inst._raw_click_hot("ev::Field(Title)", "ev", None)
+        time.sleep(0.15)
         user32.SetForegroundWindow(inst.ev_hwnd())
-        # 标题默认获得焦点：先故意多打一个 X 再按退格删掉（验证退格键），再输入英文数字 + 中文
+        # 先故意多打一个 X 再按退格删掉（验证退格键），再输入英文数字 + 中文
         typed_en = "E2EMilk"
         if NATIVE_INPUT:
             user32.SetForegroundWindow(inst.ev_hwnd())
+            time.sleep(0.1)
             type_ascii(typed_en + "X")
             user32.keybd_event(0x08, 0, 0, None)  # VK_BACK
             time.sleep(0.02)
