@@ -131,6 +131,12 @@ pub struct Ui {
     pub geo_failed: bool,
     /// 开机自动启动开关（与设置项同步）
     pub auto_start: bool,
+    /// 是否显示系统托盘图标（与设置项同步）
+    pub tray_icon: bool,
+    /// 功能页「重载配置」按钮反馈提示的有效截止时间（`ui.now` 秒数）
+    pub cfg_reload_flash_until: f64,
+    /// 功能页「重载待办数据」按钮反馈提示的有效截止时间（`ui.now` 秒数）
+    pub notes_reload_flash_until: f64,
     /// 「记事」插件是否已启用并成功加载
     pub events_on: bool,
     /// 插件运行状态说明（设置→功能 展示，如「已加载 · 约 603 KB」/「未加载 · 0 占用」）
@@ -207,6 +213,9 @@ impl Ui {
             city_name: "北京".into(),
             geo_failed: false,
             auto_start: true,
+            tray_icon: true,
+            cfg_reload_flash_until: 0.0,
+            notes_reload_flash_until: 0.0,
             events_on: false,
             ev_mem: "未加载 · 0 占用".into(),
             ev_count: 0,
@@ -751,21 +760,21 @@ fn draw_calendar(p: &Painter, s: &DrawingSession, ui: &Ui) {
         let sub_ts = if !cell.out && cell.kind == SubKind::Month { &t_sub_bold } else { &t_sub };
         p.text_center(s, x + cw / 2.0, y + 24.5, &cell.sub, sub_ts, sub_color);
 
-        // 记事徽标：格子右上角数字 = 当天未完成记事数（超过 9 显示 9+）
+        // 记事徽标：格子右上角数字 = 当天未完成记事数（超过 9 显示 9+，紧凑尺寸避免蹭到两位日期数字）
         let badge = ui.ev_counts.get(&day_key(cell.date)).copied().unwrap_or(0);
         if badge > 0 {
             let txt = if badge > 9 { "9+".to_string() } else { badge.to_string() };
-            let t_badge = Ts::new(8.5, WEIGHT_BOLD, 8.5).tab();
+            let t_badge = Ts::new(8.0, WEIGHT_BOLD, 8.0).tab();
             let tw = p.text_width(&t_badge, &txt);
-            let bw = (tw + 6.0).max(14.0);
-            let bh = 13.0f32;
-            let bx = x + cw - 2.0 - bw;
-            let by = y + 2.0;
+            let bw = (tw + 4.5).max(12.5);
+            let bh = 11.5f32;
+            let bx = x + cw - 1.2 - bw;
+            let by = y + 1.5;
             let th = p.text_height(&t_badge);
             let ty = by + (bh - th) / 2.0;
             ui.ev_badge_rects.borrow_mut().push((day_key(cell.date), Rect::from_xywh(bx, by, bw, bh)));
             if cell.today {
-                p.fill_rrect(s, bx, by, bw, bh, 6.5, WHITE);
+                p.fill_rrect(s, bx, by, bw, bh, bh / 2.0, WHITE);
                 p.text_center(s, bx + bw / 2.0, ty, &txt, &t_badge, pal().accent_text);
             } else {
                 let bg = if cell.out {
@@ -774,7 +783,7 @@ fn draw_calendar(p: &Painter, s: &DrawingSession, ui: &Ui) {
                 } else {
                     pal().accent
                 };
-                p.fill_rrect(s, bx, by, bw, bh, 6.5, bg);
+                p.fill_rrect(s, bx, by, bw, bh, bh / 2.0, bg);
                 p.text_center(s, bx + bw / 2.0, ty, &txt, &t_badge, WHITE);
             }
         }

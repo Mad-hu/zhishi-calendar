@@ -27,6 +27,13 @@ HIGHLIGHTS: dict[str, list[str]] = {
         "**数据目录开放 + 原生 AI skills**：设置与记事改为程序目录旁 `data\\` 下的普通 JSON（`config.json` / `notes.json`），外部修改约 1 秒热加载生效；附赠 `skills/zhishi-calendar/SKILL.md` 与 Python 读写脚本 `zhishi_notes.py`，可直接交给其他 AI 工具读写记事和自定义配置。",
         "**界面与交互打磨**：设置页改为右上角关闭；标题栏新增「记事」入口；记事列表四类事项专属图标（清单 / 铃铛 / 爱心 / 折角便签）与标签、按钮分层布局；弹窗与列表细节同步优化。",
     ],
+    "1.1.9": [
+        "**系统托盘图标可自由开关**：「设置 → 常规设置 → 显示托盘图标」（对应 `config.json` 的 `tray_icon`）一键显示/隐藏，立即生效并持久保存。隐藏后左键点任务栏时钟照样弹日历、右键点任务栏时钟照样进「设置… / 退出」菜单，再次双击桌面快捷方式也能打开；托盘悬停提示改为显示真实版本号。",
+        "**外部改文件：0 后台轮询，三种清晰生效方式**：彻底移除后台每秒检查文件与「自动热加载」开关，只保留 ① 外部发信号立即重载 ② 界面手动重载 ③ 重启生效。AI 或脚本用 `zhishi_notes.py` 写完待办/配置会**自动发送系统广播信号 `ZhishiCalendarReload`**，日历毫秒级重读（多实例同时运行也不漏）；手动改完 JSON 也可跑 `zhishi_notes.py notify` 或 `zhishi-calendar.exe --reload` 主动通知。",
+        "**「重载配置」与「重载待办数据」各自独立**：「设置 → 功能」新增两个独立固定宽按钮，分别只重读 `config.json` 系统设置（外观、布局、城市、开关）或只重读 `notes.json` 待办数据并刷新徽标，互不串扰，点击带蓝色对勾反馈。",
+        "**「设置 → 功能」页全新编排 + 横版双列适配**：收敛为「记事插件」「报时与提醒」「重载与数据目录」三张干净卡片，去掉外部游离文字和重复标签；竖版单列一屏看完，横版（左右布局）自动分为左右两列，左列记事与报时、右列重载与数据目录。移除冗余的已加载/条数状态与「全天提醒时刻」入口（新建提醒默认 09:00）；报时关闭时子项整体置灰不可点；自定义音色标签统一换行省略、删除二次确认，长数据目录单行省略号显示。",
+        "**细节修复与严格质量门禁**：`9+` 未完成徽标胶囊收紧尺寸，不再蹭到下方两位日期数字右上角；报时试听中关闭报时会立即停止播放。本版起强制引入 Code Review + 真实鼠标键盘 E2E 测试 + 发布签核门禁（未通过不得上线）。",
+    ],
 }
 
 
@@ -85,6 +92,15 @@ def build(tag: str) -> str:
 - **给其他 AI 工具用**：把包内 `skills/zhishi-calendar/SKILL.md` 交给 Claude Code / Cursor / WorkBuddy 等工具即可；也可直接用 `python skills/zhishi-calendar/scripts/zhishi_notes.py --help` 进行增删改查与配置修改。在「设置 → 功能」页可一键「打开数据目录」「AI 技能说明」。
 - 发布页面与自动更新清单：[Release {tag}]({rel_base})
 """
+    try:
+        ver_tuple = tuple(int(x) for x in version.split("-")[0].split(".")[:3])
+    except ValueError:
+        ver_tuple = (0, 0, 0)
+    if ver_tuple >= (1, 1, 9):
+        old_hot = "- **手动改 / AI 改**：`config.json`（设置）和 `notes.json`（记事）都是普通 UTF-8 JSON（不用 JSON5：程序保存设置会整体重写，注释留不住，字段说明都写进了 `SKILL.md`）。程序运行中修改约 1 秒内热加载生效；只写部分配置字段也会与现有配置合并。改坏 JSON 不会导致崩溃或丢数据，程序会保留内存数据并在覆盖前备份为 `*.external.bak`。"
+        new_hot = "- **手动改 / AI 改（本版起默认 0 后台轮询）**：`config.json` 和 `notes.json` 都是普通 UTF-8 JSON。外部修改后通过三条途径生效：**① 发信号**（`python skills/zhishi-calendar/scripts/zhishi_notes.py notify` 或 `zhishi-calendar.exe --reload`，用脚本 `add`/`update`/`delete`/`done`/`config set` 写数据会**自动发信号**，日历立即重载配置与待办）；**② 界面手动重载**（「设置 → 功能」分别点「重载配置」或「重载待办数据」，只加载对应文件）；**③ 重启日历**。若手改后未重载就先在界面里改其它设置，界面保存会覆盖未加载的手改内容，请先重载。改坏 JSON 不会崩溃，会保留内存数据并在覆盖前备份为 `*.external.bak`。"
+        if old_hot in guide_md:
+            guide_md = guide_md.replace(old_hot, new_hot, 1)
     return f"# 知时日历 {tag}\n\n{highlights_md}\n\n## 界面预览\n{gallery_md}\n## 完整更新明细\n\n{body}\n{guide_md}\n"
 
 

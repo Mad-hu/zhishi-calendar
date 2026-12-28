@@ -52,3 +52,18 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
         run: python tools/smoke.py
+
+      - name: User E2E test (real process, windows, inputs, tray, IPC)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/e2e_test.py --report dist/e2e-report.json
+
+      - name: Upload E2E failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-diagnostics-ci
+          path: |
+            dist/e2e-report.json
+            dist/e2e-artifacts/
+          if-no-files-found: ignore

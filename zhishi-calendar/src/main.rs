@@ -40,6 +40,9 @@ const TOGGLE_MSG: u32 = 0x8006;
 const CLOCK_MENU_MSG: u32 = 0x8008;
 /// 外部请求正常退出（安装包 / 更新助手通过 `zhishi-calendar.exe --exit` 触发）。
 const WM_APP_EXIT: u32 = 0x8009;
+/// 外部触发重载用的注册窗口消息名（与 ZhishiCalendarShow 同为广播机制：多实例同时运行也不会漏通知）。
+const RELOAD_MSG_NAME: &str = "ZhishiCalendarReload";
+static RELOAD_MSG: AtomicU32 = AtomicU32::new(0);
 
 /// 任务栏时钟屏幕热区 (left, top, right, bottom)，每 3 秒刷新；用于低级鼠标钩子拦截时钟点击。
 static CLOCK_RECT: [AtomicI32; 4] = [
@@ -419,9 +422,12 @@ fn add_tray_icon(hwnd: *mut c_void) {
     nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.u_callback_message = WM_APP_TRAY;
     nid.h_icon = hicon;
-    set_tip(&mut nid.sz_tip, "知时日历 v1.0.0");
+    set_tip(&mut nid.sz_tip, concat!("知时日历 v", env!("CARGO_PKG_VERSION")));
     unsafe {
-        Shell_NotifyIconW(NIM_ADD, &mut nid);
+        // 图标已存在（如重复同步）时 NIM_ADD 会失败，退回 NIM_MODIFY 确保状态与提示同步
+        if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
+            Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+        }
     }
 }
 
@@ -432,6 +438,17 @@ fn remove_tray_icon(hwnd: *mut c_void) {
     nid.u_id = 1;
     unsafe {
         Shell_NotifyIconW(NIM_DELETE, &mut nid);
+    }
+}
+
+/// 外部工具主动触发一次重载：向当前会话广播注册消息 `ZhishiCalendarReload`，所有运行中的日历实例都会收到。
+/// 无需后台监听线程或事件句柄，不发端口、不留文件锁；日历未运行时消息自然丢弃，下次启动读取文件即可。
+fn broadcast_reload() {
+    unsafe {
+        let msg = RegisterWindowMessageW(wide16(RELOAD_MSG_NAME).as_ptr());
+        if msg != 0 {
+            PostMessageW(0xFFFF as *mut c_void, msg, 0, 0); // HWND_BROADCAST
+        }
     }
 }
 
@@ -815,6 +832,7 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
     let mut ui = Ui::new(today, hms);
     ui.hms = hms;
     let cfg0 = store::load();
+    ui.tray_icon = cfg0.tray_icon.unwrap_or(true);
     ui.chime = cfg0.chime.clone();
     ui.default_time = cfg0.default_time.clone().unwrap_or_else(|| "09:00".into());
     if let Ok(t) = std::env::var("ZHISHI_THEME") {
@@ -1064,7 +1082,7 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
 
     match state.as_str() {
         "settings" | "settings_city" | "settings_sug" | "settings_sug6" | "about" | "settings_help" | "features"
-        | "features_pick" | "features_hour" | "features_custom" | "features_del" | "features_play" => {
+        | "features_pick" | "features_hour" | "features_custom" | "features_del" | "features_play" | "features_chime_off" => {
             use zhishi_calendar::ui_settings::{Settings, StTab, WxMode};
             let mut st = Settings::new(WxMode::Auto, "北京");
             st.geo_failed = true;
@@ -1072,16 +1090,16 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
             let auto_on = std::env::var("ZHISHI_AUTOSTART").as_deref() != Ok("0");
             ui.auto_start = auto_on;
             st.auto_start = auto_on;
+            st.tray_icon = ui.tray_icon;
             st.ev_on = ui.events_on;
             st.ev_mem = ui.ev_mem.clone();
             st.ev_count = ui.ev_count;
             st.chime = ui.chime.clone();
-            st.default_time = ui.default_time.clone();
             match state.as_str() {
                 "settings_city" => {
                     st.mode = WxMode::City;
                 }
-                "features" | "features_pick" | "features_hour" | "features_custom" | "features_del" | "features_play" => {
+                "features" | "features_pick" | "features_hour" | "features_custom" | "features_del" | "features_play" | "features_chime_off" => {
                     st.tab = StTab::Features;
                     st.chime.on = true;
                     if state == "features_custom" || state == "features_del" {
@@ -1096,8 +1114,11 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
                     if state == "features_del" {
                         st.confirm_del = Some(st.chime.files[0].clone());
                     }
+                    if state == "features_chime_off" {
+                        st.chime.on = false;
+                    }
                     if state == "features_pick" {
-                        st.pick = Some(zhishi_calendar::ui_settings::StPickKind::DefaultTime);
+                        st.pick = Some(zhishi_calendar::ui_settings::StPickKind::EndHour);
                     } else if state == "features_hour" {
                         st.pick = Some(zhishi_calendar::ui_settings::StPickKind::StartHour);
                     }
@@ -1236,11 +1257,9 @@ struct App {
 
     // 网络 / 持久化
     cfg: store::SavedConfig,
-    /// 上次检查 `config.json` 外部修改的时间（节流）
-    last_cfg_check: Option<Instant>,
-    /// 上次见到的 `config.json` 文件指纹（外部修改热加载）
+        /// 上次见到的 `config.json` 文件指纹（外部修改对比）
     cfg_sig: Option<(u128, u64)>,
-    /// 上次见到的 `notes.json` 文件指纹（外部修改后自动刷新记事列表与徽标）
+    /// 上次同步的 `notes.json` 文件指纹
     notes_sig: Option<(u128, u64)>,
     city: api::City,
     mock_mode: bool,
@@ -1419,7 +1438,6 @@ impl App {
             st.ev_mem = self.ui.ev_mem.clone();
             st.ev_count = self.ui.ev_count;
             st.chime = self.ui.chime.clone();
-            st.default_time = self.ui.default_time.clone();
         }
         wake_ui();
     }
@@ -1454,7 +1472,6 @@ impl App {
         if let Some(st) = &mut self.ui.settings {
             st.ev_count = count;
             st.chime = self.ui.chime.clone();
-            st.default_time = self.ui.default_time.clone();
         }
         self.notes_sig = store::file_sig(&store::notes_path());
     }
@@ -2087,9 +2104,11 @@ impl App {
                     | Hot::StChimeCustomDel(_)
                     | Hot::StChimeTest
                     | Hot::StChimeFile
-                    | Hot::StDefTime
                     | Hot::StDataDir
                     | Hot::StSkills
+                    | Hot::TrayIcon
+                    | Hot::StReloadCfg
+                    | Hot::StReloadNotes
                     | Hot::StPickMask
                     | Hot::StPickVal(_)
                     | Hot::StDelCancel
@@ -2405,38 +2424,6 @@ impl App {
         self.ui.hover = None;
     }
 
-    /// 外部工具 / 手动修改 `config.json` 后热加载：文件指纹变化且内容合法时只应用变化的字段；
-    /// 文件暂时写坏（半截 / 语法错误）时保留内存中的配置，下次保存前由 store 备份坏文件。
-    fn check_cfg_external(&mut self) {
-        let sig = store::file_sig(&store::config_path());
-        if sig.is_none() || sig == self.cfg_sig {
-            return;
-        }
-        self.cfg_sig = sig;
-        let Ok(new_cfg) = store::load_merge(&self.cfg) else {
-            return;
-        };
-        self.apply_cfg(new_cfg);
-    }
-
-    /// 外部修改 `notes.json` 后热刷新：调用插件（其内部按文件指纹热加载）并更新记事列表与日历徽标。
-    fn check_notes_external(&mut self) {
-        let sig = store::file_sig(&store::notes_path());
-        if sig.is_none() || sig == self.notes_sig {
-            return;
-        }
-        self.notes_sig = sig;
-        if self.events.is_none() {
-            return;
-        }
-        self.ev_sync_info();
-        self.ev_reload_list();
-        self.ev_refresh_counts(true);
-        self.ev_tip_key = None;
-        self.ui.ev_tip = None;
-        wake_ui();
-    }
-
     /// 把外部修改后的配置应用到运行态（只处理发生变化的字段）。
     fn apply_cfg(&mut self, new: store::SavedConfig) {
         let old = std::mem::replace(&mut self.cfg, new.clone());
@@ -2512,6 +2499,11 @@ impl App {
         // 整点报时 / 全天默认提醒时刻
         let chime_key = |c: &evui::ChimeCfg| serde_json::to_value(c).ok();
         if chime_key(&old.chime) != chime_key(&new.chime) || old.default_time != new.default_time {
+            if !new.chime.on && self.ui.sound_playing {
+                stop_bg_audio();
+                self.ui.sound_playing = false;
+                self.ui.sound_until = 0.0;
+            }
             self.ui.chime = new.chime.clone();
             self.ui.default_time = new
                 .default_time
@@ -2522,15 +2514,61 @@ impl App {
             self.ev.default_time = self.ui.default_time.clone();
             if let Some(st) = &mut self.ui.settings {
                 st.chime = self.ui.chime.clone();
-                st.default_time = self.ui.default_time.clone();
             }
             self.ev_tip_key = None;
+            changed = true;
+        }
+
+        // 系统托盘图标显隐
+        if old.tray_icon.unwrap_or(true) != new.tray_icon.unwrap_or(true) {
+            let on = new.tray_icon.unwrap_or(true);
+            self.ui.tray_icon = on;
+            self.set_tray_icon_visible(on);
+            if let Some(st) = &mut self.ui.settings {
+                st.tray_icon = on;
+            }
             changed = true;
         }
 
         if changed {
             wake_ui();
         }
+    }
+
+    /// 立即添加或移除系统托盘图标。
+    fn set_tray_icon_visible(&mut self, on: bool) {
+        if on {
+            add_tray_icon(self.hwnd);
+        } else {
+            remove_tray_icon(self.hwnd);
+        }
+    }
+
+    /// 重载磁盘外部文件：`do_cfg` 重读系统配置 `config.json`，`do_notes` 重读待办数据 `notes.json`。
+    fn reload_external(&mut self, do_cfg: bool, do_notes: bool) {
+        if do_cfg {
+            self.cfg_sig = store::file_sig(&store::config_path());
+            if let Ok(new_cfg) = store::load_merge(&self.cfg) {
+                self.apply_cfg(new_cfg);
+            }
+            if let Some(st) = &mut self.ui.settings {
+                st.auto_start = self.ui.auto_start;
+                st.tray_icon = self.ui.tray_icon;
+                st.ev_on = self.ui.events_on;
+                st.chime = self.ui.chime.clone();
+            }
+        }
+        if do_notes {
+            self.notes_sig = store::file_sig(&store::notes_path());
+            if self.events.is_some() {
+                self.ev_sync_info();
+                self.ev_reload_list();
+                self.ev_refresh_counts(true);
+            }
+            self.ev_tip_key = None;
+            self.ui.ev_tip = None;
+        }
+        wake_ui();
     }
 
     /// 用资源管理器打开数据目录（配置 / 记事数据 / skills 所在位置）。
@@ -2645,6 +2683,17 @@ impl App {
                 }
                 Act::OpenDataDir => self.open_data_dir(),
                 Act::OpenSkills => self.open_skills(),
+                Act::SetTrayIcon(v) => {
+                    self.cfg.tray_icon = Some(v);
+                    self.save_cfg();
+                    self.ui.tray_icon = v;
+                    self.set_tray_icon_visible(v);
+                    if let Some(st) = &mut self.ui.settings {
+                        st.tray_icon = v;
+                    }
+                }
+                Act::ReloadCfg => self.reload_external(true, false),
+                Act::ReloadNotes => self.reload_external(false, true),
                 Act::SetAutoStart(v) => {
                     self.cfg.auto_start = Some(v);
                     self.save_cfg();
@@ -2682,6 +2731,11 @@ impl App {
                 Act::SetEventsEnabled(v) => self.ev_set_enabled(v),
                 Act::OpenEvents => self.open_events(None, None),
                 Act::ChimeSet => {
+                    if !self.ui.chime.on && self.ui.sound_playing {
+                        stop_bg_audio();
+                        self.ui.sound_playing = false;
+                        self.ui.sound_until = 0.0;
+                    }
                     self.cfg.chime = self.ui.chime.clone();
                     self.cfg.default_time = Some(self.ui.default_time.clone());
                     self.save_cfg();
@@ -2690,7 +2744,6 @@ impl App {
                     self.ev.default_time = self.ui.default_time.clone();
                     if let Some(st) = &mut self.ui.settings {
                         st.chime = self.ui.chime.clone();
-                        st.default_time = self.ui.default_time.clone();
                     }
                     self.ev_tip_key = None;
                     wake_ui();
@@ -3627,8 +3680,76 @@ fn handle_pop_message(
     }
 }
 
+
+/// E2E 测试观测快照：仅在设置环境变量 `ZHISHI_STATE_DUMP` 时写出（正常运行零开销），
+/// 导出当前窗口可见性、开关状态、徽标统计以及主面板与记事窗口的可点击热区逻辑坐标，
+/// 供自动化 E2E 脚本换算屏幕坐标后用真实鼠标输入点击界面元素。
+fn maybe_dump_state(a: &App) {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let path = PATH.get_or_init(|| std::env::var("ZHISHI_STATE_DUMP").ok());
+    let Some(path) = path else { return };
+    let st = &a.ui;
+    let mut hots: Vec<serde_json::Value> = st
+        .hots
+        .borrow()
+        .iter()
+        .map(|(h, r)| serde_json::json!({"name": format!("{:?}", h), "x": r.left, "y": r.top, "w": r.right - r.left, "h": r.bottom - r.top}))
+        .collect();
+    for (h, r) in &a.ev.hots {
+        hots.push(serde_json::json!({"name": format!("ev::{:?}", h), "x": r.left, "y": r.top, "w": r.right - r.left, "h": r.bottom - r.top}));
+    }
+    let today_badge = st.ev_counts.get(&zhishi_calendar::ui::day_key(st.today)).copied().unwrap_or(0);
+    let settings_tab = st.settings.as_ref().map(|s| match s.tab {
+        zhishi_calendar::ui_settings::StTab::General => "general",
+        zhishi_calendar::ui_settings::StTab::Features => "features",
+        zhishi_calendar::ui_settings::StTab::About => "about",
+    });
+    let v = serde_json::json!({
+        "hwnd": a.hwnd as usize,
+        "ev_hwnd": a.ev_hwnd as usize,
+        "scale": a.scale,
+        "ev_scale": a.ev_scale,
+        "visible": a.visible,
+        "panel_w": st.panel_w(),
+        "panel_h": a.panel_h,
+        "landscape": st.landscape,
+        "dark": zhishi_calendar::theme::is_dark(),
+        "tray_icon": st.tray_icon,
+        "auto_start": st.auto_start,
+        "events_on": st.events_on,
+        "ev_count": st.ev_count,
+        "today_badge": today_badge,
+        "badge_days": st.ev_counts.len(),
+        "ev_counts": st.ev_counts,
+        "chime_on": st.chime.on,
+        "sound_playing": st.sound_playing,
+        "settings_open": st.settings.is_some(),
+        "settings_tab": settings_tab,
+        "ev_opened": a.ev.opened,
+        "hots": hots,
+    });
+    if let Ok(txt) = serde_json::to_string(&v) {
+        let tmp = format!("{}.{}.tmp", path, std::process::id());
+        if std::fs::write(&tmp, txt).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
 fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
     NEED_PAINT.store(true, Ordering::Relaxed);
+    if msg == WM_LBUTTONUP || msg == WM_APP_TICK || msg == WM_KEYUP {
+        if let Ok(a) = app.try_borrow() {
+            maybe_dump_state(&a);
+        }
+    }
+    let reload_msg = RELOAD_MSG.load(Ordering::Relaxed);
+    if reload_msg != 0 && msg == reload_msg {
+        if let Ok(mut a) = app.try_borrow_mut() {
+            a.reload_external(true, true);
+        }
+        return Some(0);
+    }
     let show_msg = SHOW_MSG.load(Ordering::Relaxed);
     if show_msg != 0 && msg == show_msg {
         if let Ok(mut a) = app.try_borrow_mut() {
@@ -3927,12 +4048,21 @@ fn run() -> windows_canvas::Result<()> {
         }
         return Ok(());
     }
+    // `zhishi-calendar.exe --reload`：请正在运行的实例立即重读磁盘上的 config.json 与 notes.json 后退出
+    if std::env::args().any(|a| a == "--reload") {
+        broadcast_reload();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        return Ok(());
+    }
     update::cleanup_stale_files();
     let show_msg = unsafe { RegisterWindowMessageW(wide16("ZhishiCalendarShow").as_ptr()) };
     SHOW_MSG.store(show_msg, Ordering::Relaxed);
+    let reload_msg = unsafe { RegisterWindowMessageW(wide16(RELOAD_MSG_NAME).as_ptr()) };
+    RELOAD_MSG.store(reload_msg, Ordering::Relaxed);
     // 单实例：已有实例则唤醒其显示并退出（ZHISHI_DATA 隔离的测试实例允许多开，不打扰真实实例）
+    let mutex_suffix = std::env::var("ZHISHI_MUTEX_SUFFIX").unwrap_or_default();
     if std::env::var_os("ZHISHI_DATA").is_none() {
-        let mutex_name = wide16("Local\\ZhishiCalendar_SingleInstance");
+        let mutex_name = wide16(&format!("Local\\ZhishiCalendar_SingleInstance{mutex_suffix}"));
         unsafe { SetLastError(0) };
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
         if !mutex.is_null() && unsafe { GetLastError() } == 183 {
@@ -3949,6 +4079,7 @@ fn run() -> windows_canvas::Result<()> {
     let mut cfg = store::load();
     cfg.chime.normalize();
     ui.chime = cfg.chime.clone();
+    ui.tray_icon = cfg.tray_icon.unwrap_or(true);
     ui.default_time = cfg.default_time.clone().unwrap_or_else(|| "09:00".into());
     // 布局：自动=屏幕可用高度不足时使用左右布局；竖版 / 左右 按用户偏好
     ui.layout = store::layout_index(&cfg.layout);
@@ -4001,7 +4132,6 @@ fn run() -> windows_canvas::Result<()> {
         panel_w: W as f32,
         panel_h: H as f32,
         cfg,
-        last_cfg_check: None,
         cfg_sig: store::file_sig(&store::config_path()),
         notes_sig: store::file_sig(&store::notes_path()),
         city: api::default_city(),
@@ -4139,7 +4269,9 @@ fn run() -> windows_canvas::Result<()> {
         )
     };
     MOUSE_HOOK.store(mhook, Ordering::Relaxed);
-    add_tray_icon(hwnd as *mut c_void);
+    if app.borrow().ui.tray_icon {
+        add_tray_icon(hwnd as *mut c_void);
+    }
     {
         let mut a = app.borrow_mut();
         a.hwnd = hwnd as *mut c_void;
@@ -4420,11 +4552,11 @@ fn run() -> windows_canvas::Result<()> {
             a.ev_refresh_counts(false);
             a.ev_sync_tip();
             a.ev_tick();
-            // 外部修改 config.json 后热加载（最多每秒检查一次文件指纹）
-            if a.last_cfg_check.is_none_or(|t| t.elapsed().as_secs() >= 1) {
-                a.last_cfg_check = Some(Instant::now());
-                a.check_cfg_external();
-                a.check_notes_external();
+            // 手动重载按钮的「已重载」反馈动画期间持续重绘，结束后恢复常态
+            if (a.ui.cfg_reload_flash_until > 0.0 && a.ui.now < a.ui.cfg_reload_flash_until + 1.0)
+                || (a.ui.notes_reload_flash_until > 0.0 && a.ui.now < a.ui.notes_reload_flash_until + 1.0)
+            {
+                need_paint = true;
             }
             // 到点弹窗已关闭：窗口若仍开着，退出临时置顶
             if a.ev_topmost && a.ev.popup.is_none() {
@@ -4491,6 +4623,7 @@ fn run() -> windows_canvas::Result<()> {
             zhishi_calendar::ui::draw(&painter, &s, &a.ui);
             drop(s);
             let _ = chain.present()?;
+            maybe_dump_state(&a);
         }
         // 记事独立窗口：仅当打开且本帧内容确有变化时绘制（关闭后不占用 GPU 绘制）
         if app_draw.borrow().ev.opened && need_paint {

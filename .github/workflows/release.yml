@@ -29,13 +29,18 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Release gate (verify Code Review & E2E sign-off before building)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/release_gate.py verify --tag "${{ steps.ver.outputs.tag }}"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -70,6 +75,11 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python tools/smoke.py
 
+      - name: User E2E test (real process, windows, inputs, tray, IPC)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/e2e_test.py --report dist/e2e-report-ci.json
+
       - name: Ensure Inno Setup
         shell: pwsh
         run: |
@@ -92,6 +102,11 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python tools/release_notes.py --tag "${{ steps.ver.outputs.tag }}" --out dist/release-notes.md
 
+      - name: Release gate (final verification with fresh CI E2E report)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/release_gate.py verify --tag "${{ steps.ver.outputs.tag }}" --ci-e2e-report dist/e2e-report-ci.json
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -105,3 +120,14 @@ jobs:
             dist/ZhishiCalendar-${{ steps.ver.outputs.version }}-Setup-x64.exe
             dist/SHA256SUMS.txt
             dist/update.json
+
+      - name: Upload E2E failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-diagnostics-${{ steps.ver.outputs.tag }}
+          path: |
+            dist/e2e-report-ci.json
+            dist/e2e-artifacts/
+          if-no-files-found: ignore
+

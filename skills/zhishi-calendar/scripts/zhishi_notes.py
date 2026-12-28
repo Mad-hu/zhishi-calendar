@@ -147,6 +147,7 @@ def default_config() -> dict:
         "mode": "auto",
         "city": None,
         "auto_start": None,
+        "tray_icon": None,
         "theme": "system",
         "layout": "auto",
         "events_enabled": False,
@@ -316,6 +317,8 @@ def validate_config(data: dict) -> list[str]:
                 errs.append("city.geo 必须是 true/false")
     if data.get("auto_start") is not None and not isinstance(data.get("auto_start"), bool):
         errs.append("auto_start 必须是 true / false / null")
+    if data.get("tray_icon") is not None and not isinstance(data.get("tray_icon"), bool):
+        errs.append("tray_icon 必须是 true / false / null")
     if data.get("theme", "system") not in ("system", "light", "dark"):
         errs.append("theme 必须是 system / light / dark")
     if data.get("layout", "auto") not in ("auto", "portrait", "landscape"):
@@ -628,13 +631,50 @@ def cmd_config(d: Path, args: argparse.Namespace) -> None:
             if sub not in cfg["chime"]:
                 raise SystemExit(f"未知配置项：{key}")
             cfg["chime"][sub] = parse_scalar(raw)
-        elif key in ("mode", "auto_start", "theme", "layout", "events_enabled", "default_time"):
+        elif key in ("mode", "auto_start", "tray_icon", "theme", "layout", "events_enabled", "default_time"):
             cfg[key] = parse_scalar(raw)
         else:
-            raise SystemExit(f"未知配置项：{key}（可用：mode city auto_start theme layout events_enabled default_time chime.*）")
+            raise SystemExit(f"未知配置项：{key}（可用：mode city auto_start tray_icon theme layout events_enabled default_time chime.*）")
     save_config(d, cfg)
     print("已更新 config.json：")
     print(json.dumps(cfg, ensure_ascii=False, indent=2))
+
+
+RELOAD_MSG_NAME = "ZhishiCalendarReload"
+MAIN_WINDOW_TITLE = "知时日历"
+
+
+def notify_calendar() -> bool:
+    """通过系统广播消息 ZhishiCalendarReload 通知运行中的日历立即重载配置与记事。
+
+    使用 HWND_BROADCAST 广播：即使同时运行多个实例（如安装版 + 便携版）也都能收到，
+    不依赖后台监听线程或命名事件句柄。返回发送时是否存在运行中的日历主窗口；
+    未在运行时文件已落盘，下次启动自然读取。
+    """
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    u32 = ctypes.windll.user32
+    u32.RegisterWindowMessageW.argtypes = [ctypes.c_wchar_p]
+    u32.RegisterWindowMessageW.restype = ctypes.c_uint
+    u32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+    u32.PostMessageW.restype = ctypes.c_int
+    u32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+    u32.FindWindowW.restype = ctypes.c_void_p
+
+    hwnd = u32.FindWindowW(None, MAIN_WINDOW_TITLE)
+    msg = u32.RegisterWindowMessageW(RELOAD_MSG_NAME)
+    if msg:
+        u32.PostMessageW(ctypes.c_void_p(0xFFFF), msg, 0, 0)  # HWND_BROADCAST
+    return bool(hwnd)
+
+
+def report_notify() -> None:
+    if notify_calendar():
+        print("已通知运行中的日历立即重新加载。")
+    else:
+        print("日历当前未在运行，数据已保存，下次启动时自动读取。")
 
 
 def main() -> None:
@@ -644,10 +684,12 @@ def main() -> None:
 
     ap = argparse.ArgumentParser(description="知时日历 notes.json / config.json 读写工具")
     ap.add_argument("--data-dir", default=None, help="数据目录（默认自动定位）")
+    ap.add_argument("--no-notify", action="store_true", help="写入后不主动通知运行中的日历进程重载")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("path", help="显示数据目录与文件状态")
     sub.add_parser("validate", help="校验 notes.json / config.json")
+    sub.add_parser("notify", help="通知正在运行的日历进程立即重读磁盘上的配置与记事")
 
     p_list = sub.add_parser("list", help="列出记事")
     p_list.add_argument("--date", default=None, help="只看锚点日期等于该天（YYYY-MM-DD）的记事")
@@ -696,11 +738,19 @@ def main() -> None:
 
     if args.cmd == "path":
         cmd_path(d, args)
-    elif args.cmd == "validate":
+        return
+    if args.cmd == "validate":
         cmd_validate(d, args)
-    elif args.cmd == "list":
+        return
+    if args.cmd == "notify":
+        report_notify()
+        return
+    if args.cmd == "list":
         cmd_list(d, args)
-    elif args.cmd == "add":
+        return
+
+    # 以下子命令会修改文件
+    if args.cmd == "add":
         if not args.title:
             raise SystemExit("add 需要 --title")
         cmd_add(d, args)
@@ -712,6 +762,14 @@ def main() -> None:
         cmd_done(d, args)
     elif args.cmd == "config":
         cmd_config(d, args)
+        if args.action != "set":
+            return
+    else:
+        return
+
+    # add / update / delete / done / config set 写入成功后默认主动通知日历立即重载
+    if not args.no_notify:
+        report_notify()
 
 
 if __name__ == "__main__":

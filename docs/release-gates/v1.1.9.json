@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "tag": "v1.1.9",
+  "version": "1.1.9",
+  "created_at": "2026-12-28T12:50:58+00:00",
+  "code_digest": "71d3ac866131028d0c42b2238458d9081ab38d9a9c3d31091ce5aaa69720909a",
+  "digest_file_count": 54,
+  "review": {
+    "status": "passed",
+    "reviewer": "AI Agent (Code Review)",
+    "summary": "完成 Code Review 与多轮真实进程 E2E 回归：修复多实例命名事件漏通知（改为 ZhishiCalendarReload 广播消息）、报时试听中关报时不停止声音、全新便携版误拉取 APPDATA 旧数据、托盘 NIM_ADD 重复兜底与重复同步、文档残留热加载说明等 5 类问题；补充迁移门控单测与 16 个用户习惯 E2E 场景，全部通过。",
+    "findings_fixed": [
+      "多实例下 AutoReset 命名事件只唤醒一个且常驻监听线程句柄不释放 -> 重构为 RegisterWindowMessage 广播 ZhishiCalendarReload，移除监听线程与句柄",
+      "报时试听过程中关闭报时开关或外部重载关闭报时未停止声音 -> Act::ChimeSet 与 apply_cfg 统一 stop_bg_audio 并复位 sound_playing",
+      "全新便携包首次启动误将 %APPDATA% 中其它旧版数据复制进自身 data 目录 -> 收紧迁移门控（仅老便携同级 data.json / 安装版 unins*.exe / 显式环境变量触发）并补单测",
+      "托盘图标重复添加 NIM_ADD 无兜底与手动重载重复 set_tray_icon_visible -> NIM_MODIFY 回退并去除冗余同步",
+      "SKILL/README/release_notes 中残留的 1 秒热加载描述与命名事件命令同步更正"
+    ],
+    "reviewed_at": "2026-12-28T12:50:58+00:00"
+  },
+  "e2e": {
+    "status": "passed",
+    "passed": 16,
+    "failed": 0,
+    "skipped": 0,
+    "duration_sec": 28.93,
+    "input_mode": "window_messages",
+    "report_sha256": "f3ee3c33d3a8161891795701dbc40e1df8276e6d0a21b09deb7797520746a243",
+    "finished_at": "2026-12-28T20:50:57",
+    "cases": [
+      "cold_start",
+      "show_panel",
+      "open_settings_mouse",
+      "tray_toggle",
+      "features_tab",
+      "enable_events",
+      "ai_add_auto_reload",
+      "no_background_polling",
+      "manual_reload_notes_only",
+      "manual_reload_cfg_only",
+      "signal_channels",
+      "notes_window_typing",
+      "chime_preview_stop_on_disable",
+      "landscape_features",
+      "restart_applies_config",
+      "single_instance_wakeup"
+    ]
+  }
+}

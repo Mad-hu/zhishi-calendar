@@ -36,10 +36,18 @@ python scripts/zhishi_notes.py --data-dir "D:\ZhishiCalendar\data" path
 
 ## 2. 修改后如何生效
 
-- 程序运行中即可直接改文件。**保存后约 1 秒内自动热加载**：`notes.json` 在下一次与插件交互时热替换（日历徽标、记事窗口、到点提醒随即可见），`config.json` 修改外观/布局/城市/插件开关/报时等会立即生效。
+程序运行中即可直接改文件。**首选方式是用附带脚本写，写完自动“敲门”通知日历立即重载**（外部触发，后台 0 轮询）：
+
+程序**不做后台自动文件轮询**，外部修改只有三种生效途径：
+1. **发信号立即重载（首选，用 `zhishi_notes.py` 写会自动发）**：`add` / `update` / `delete` / `done` / `config set` 在原子写盘并校验成功后，会自动发送注册窗口消息广播 `ZhishiCalendarReload`；所有正在运行的日历实例收到后立即重读 `config.json` 与 `notes.json` 并刷新徽标/列表/设置，毫秒级生效（后台 0 常驻监听线程、0 轮询）。若不想自动通知，可在子命令前加全局参数 `--no-notify`。
+2. **手动发信号（直接手改 JSON 后）**：保存后任选一种方式主动“敲门”，日历立即重读两个文件：
+   - `python scripts/zhishi_notes.py notify`（输出“已通知…”说明日历正在运行并已收到信号）；
+   - 运行 `<程序目录>/zhishi-calendar.exe --reload`（发完通知立即退出）；
+   - 也可用 `zhishi-calendar.exe --reload` 发完广播即退出（不会新开第二个日历窗口，原实例继续运行）。
+3. **不发信号时**：只会在**下次启动日历**，或用户在「设置 → 功能」手动点击「重载配置」（只重读 `config.json`）/「重载待办数据」（只重读 `notes.json`）按钮后生效。
 - 建议**先写临时文件再整体替换**（脚本已内置原子写），不要原地截断重写，避免程序读到半截文件。
 - 外部改成非法 JSON 时：程序保留内存里原有数据，不会崩溃；下次程序自己保存前会把坏文件备份成 `*.external.bak` 再覆盖。
-- `config.json` 支持“只写要改的键”热合并（未写的键保持当前值）；但**程序自己保存设置时会重写整个文件**，所以每次都请先读全量、改完再写回，不要依赖注释或未知字段。
+- `config.json` 支持“只写要改的键”合并（未写的键保持当前值）；但**程序自己保存设置时会用内存中的完整配置重写整个文件**：手动改了 `config.json` 后务必先发信号、点重载或重启让它生效，再让用户在界面里改其它开关，否则未加载的手改内容会被界面保存覆盖。
 - 文件必须是 **UTF-8 JSON**（允许带 BOM），**不支持注释**（JSON 标准不支持，写 `//` 会导致解析失败）。字段说明写在本文件里即可。
 
 ## 3. `notes.json` 结构
@@ -130,7 +138,8 @@ python scripts/zhishi_notes.py --data-dir "D:\ZhishiCalendar\data" path
     "file": "",
     "files": []
   },
-  "default_time": "09:00"
+  "default_time": "09:00",
+  "tray_icon": true
 }
 ```
 
@@ -139,11 +148,12 @@ python scripts/zhishi_notes.py --data-dir "D:\ZhishiCalendar\data" path
 | `mode` | `"auto"` 自动定位 / `"city"` 指定城市 | 天气位置模式 |
 | `city` | `null` 或 `{"name":"北京","lat":39.9042,"lon":116.4074,"geo":false}` | `mode:"city"` 时使用的城市，`geo` 可省略 |
 | `auto_start` | `true` / `false` / `null` | 开机自启（`null` = 未设置，按开启处理） |
+| `tray_icon` | `true` / `false` / `null` | 是否显示系统托盘图标（默认 `true`；隐藏后仍可用任务栏时钟左键/右键菜单，或再次双击桌面快捷方式弹出日历） |
 | `theme` | `"system"` 跟随系统 / `"light"` 浅色 / `"dark"` 深色 | 外观 |
 | `layout` | `"auto"` / `"portrait"` 竖版 / `"landscape"` 左右 | 面板布局；`auto` = 屏幕高度不足时自动左右 |
-| `events_enabled` | `true` / `false` | 是否启用「记事」插件（关闭时不加载插件 DLL；改这里可热切换） |
+| `events_enabled` | `true` / `false` | 是否启用「记事」插件（关闭时不加载插件 DLL；发信号、重载配置或重启后热切换） |
 | `chime` | 见下 | 整点报时与提醒音色（宿主独立维护，插件关闭也生效） |
-| `default_time` | `"HH:MM"` 或 `null` | 全天事项默认提醒时刻；`null` 按 `"09:00"` |
+| `default_time` | `"HH:MM"` 或 `null` | 新建未填具体时间的事项默认提醒时刻；`null` 按 `"09:00"`（设置界面不单独展示） |
 
 `chime` 子字段：
 
@@ -156,7 +166,7 @@ python scripts/zhishi_notes.py --data-dir "D:\ZhishiCalendar\data" path
 | `file` | 本地音频路径（mp3/wav 等） | `sound:"custom"` 时使用的文件 |
 | `files` | 字符串数组 | 可选的自定义音频路径列表 |
 
-改配置的稳妥做法：先完整读取 `config.json`，只改目标字段，再原样写回；程序运行中约 1 秒内生效。
+改配置的稳妥做法：先完整读取 `config.json`，只改目标字段，再原样写回。用 `zhishi_notes.py config set` 修改会自动发信号立即生效；直接手改 JSON 后需发送 `notify` 信号、重启日历，或告知用户在「设置 → 功能」点「重载配置」按钮。
 
 ## 5. 附带脚本 `scripts/zhishi_notes.py`
 
@@ -174,7 +184,10 @@ python scripts/zhishi_notes.py delete ID
 python scripts/zhishi_notes.py done ID [--date 2026-12-25] [--undo]
 python scripts/zhishi_notes.py config show
 python scripts/zhishi_notes.py config set theme=dark layout=portrait events_enabled=true default_time=08:30
+python scripts/zhishi_notes.py notify                        # 手动改完 JSON 后主动通知日历立即重载（写操作已默认自动通知）
 ```
+
+`add` / `update` / `delete` / `done` / `config set` 成功后默认会自动发送重载通知，无需再手动跑 `notify`；加全局参数 `--no-notify` 可关闭这一行为。
 
 `add` / `update` 的 `--repeat` 取值：`none|daily|everyN|weekly|monthly|yearly|hourly`，配套参数：
 `--n N`（everyN）、`--weekdays 1,3,5`（weekly）、`--day D`（monthly 公历日）、`--minute M --from H --to H`（hourly）；
@@ -214,5 +227,5 @@ python scripts/zhishi_notes.py config set theme=dark layout=portrait events_enab
 }
 ```
 
-**关闭记事插件**：`config.json` 里把 `"events_enabled"` 改为 `false`（或让用户在 设置 → 功能 里关）。
-**切换深色外观 / 指定城市**：改 `theme` / `mode` + `city`。
+**关闭记事插件**：`config.json` 里把 `"events_enabled"` 改为 `false`（或让用户在 设置 → 功能 里关；用 `config set events_enabled=false` 会自动通知立即卸载）。
+**切换深色外观 / 指定城市**：改 `theme` / `mode` + `city`（用 `config set` 改会自动通知生效；直接改 JSON 文件记得再执行一次 `zhishi_notes.py notify` 或 `zhishi-calendar.exe --reload`）。

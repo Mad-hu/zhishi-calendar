@@ -43,6 +43,8 @@ pub enum Hot {
     SgItem(usize),
     /// 常规设置里的「开机自动启动」开关
     AutoStart,
+    /// 常规设置里的「显示托盘图标」开关
+    TrayIcon,
     /// 关于页的「项目主页」卡片（跳转仓库）
     RepoLink,
     /// 关于页「软件更新」行：立即更新 / 检查更新
@@ -66,10 +68,12 @@ pub enum Hot {
     StChimeCustomDel(usize),
     StChimeTest,
     StChimeFile,
-    StDefTime,
     /// 设置→功能：打开数据目录 / 打开 AI 技能说明
     StDataDir,
     StSkills,
+    /// 设置→功能：分别手动重载系统配置（config.json）与待办数据（notes.json）
+    StReloadCfg,
+    StReloadNotes,
     /// 删除自定义音频二次确认：遮罩 / 取消 / 确认删除
     StDelMask,
     StDelCancel,
@@ -97,6 +101,12 @@ pub enum Act {
     SearchCity(String),
     /// 切换开机自动启动
     SetAutoStart(bool),
+    /// 切换系统托盘图标显隐（并持久化）
+    SetTrayIcon(bool),
+    /// 手动重读磁盘上的 config.json（系统配置）
+    ReloadCfg,
+    /// 手动重读磁盘上的 notes.json（待办数据）
+    ReloadNotes,
     /// 用系统默认浏览器打开项目仓库
     OpenRepo,
     /// 软件更新：已就绪则立即更新，否则重新检查
@@ -376,6 +386,22 @@ impl Ui {
                     self.acts.push(Act::SetAutoStart(v));
                 }
             }
+            Hot::TrayIcon => {
+                let v = !self.tray_icon;
+                self.tray_icon = v;
+                if let Some(st) = &mut self.settings {
+                    st.tray_icon = v;
+                }
+                self.acts.push(Act::SetTrayIcon(v));
+            }
+            Hot::StReloadCfg => {
+                self.cfg_reload_flash_until = self.now + 1.8;
+                self.acts.push(Act::ReloadCfg);
+            }
+            Hot::StReloadNotes => {
+                self.notes_reload_flash_until = self.now + 1.8;
+                self.acts.push(Act::ReloadNotes);
+            }
             Hot::RepoLink => self.acts.push(Act::OpenRepo),
             Hot::StDataDir => self.acts.push(Act::OpenDataDir),
             Hot::StSkills => self.acts.push(Act::OpenSkills),
@@ -407,19 +433,14 @@ impl Ui {
                     self.acts.push(Act::ChimeSet);
                 }
             }
-            Hot::StChimeFrom => {
+            Hot::StChimeFrom if self.settings.as_ref().is_none_or(|st| st.chime.on) => {
                 if let Some(st) = &mut self.settings {
                     st.pick = Some(crate::ui_settings::StPickKind::StartHour);
                 }
             }
-            Hot::StChimeTo => {
+            Hot::StChimeTo if self.settings.as_ref().is_none_or(|st| st.chime.on) => {
                 if let Some(st) = &mut self.settings {
                     st.pick = Some(crate::ui_settings::StPickKind::EndHour);
-                }
-            }
-            Hot::StDefTime => {
-                if let Some(st) = &mut self.settings {
-                    st.pick = Some(crate::ui_settings::StPickKind::DefaultTime);
                 }
             }
             Hot::StPickMask => {
@@ -428,7 +449,7 @@ impl Ui {
                 }
             }
             Hot::StPickVal(v) => self.click_pick_val(v),
-            Hot::StChimeSound(idx) => {
+            Hot::StChimeSound(idx) if self.settings.as_ref().is_none_or(|st| st.chime.on) => {
                 if let Some(st) = &mut self.settings {
                     let s = match idx {
                         1 => "bell",
@@ -440,7 +461,7 @@ impl Ui {
                     self.acts.push(Act::ChimeSet);
                 }
             }
-            Hot::StChimeCustom(i) => {
+            Hot::StChimeCustom(i) if self.settings.as_ref().is_none_or(|st| st.chime.on) => {
                 if let Some(st) = &mut self.settings {
                     if let Some(path) = st.chime.files.get(i).cloned() {
                         st.chime.sound = "custom".into();
@@ -450,7 +471,7 @@ impl Ui {
                     }
                 }
             }
-            Hot::StChimeCustomDel(i) => {
+            Hot::StChimeCustomDel(i) if self.settings.as_ref().is_none_or(|st| st.chime.on) => {
                 if let Some(st) = &mut self.settings {
                     if let Some(path) = st.chime.files.get(i).cloned() {
                         st.confirm_del = Some(path);
@@ -471,14 +492,15 @@ impl Ui {
                     }
                 }
             }
-            Hot::StChimeTest => {
+            Hot::StChimeTest if self.settings.as_ref().is_none_or(|st| st.chime.on) => {
                 if let Some(st) = &self.settings {
                     self.acts.push(Act::ChimeTest(st.chime.sound.clone()));
                 }
             }
-            Hot::StChimeFile => {
+            Hot::StChimeFile if self.settings.as_ref().is_none_or(|st| st.chime.on) => {
                 self.acts.push(Act::ChimePickFile);
             }
+            _ => {}
         }
 
         // 2) 点击日历头部以外区域 → 收起年月选择器
@@ -537,7 +559,7 @@ impl Ui {
         self.acts.push(Act::PickChip(i));
     }
 
-    /// 功能页选择弹层点选：时段小时 / 全天提醒时刻（小时保持打开，选分钟自动收起）。
+    /// 功能页选择弹层点选：整点报时开始 / 结束时段小时。
     fn click_pick_val(&mut self, v: u16) {
         use crate::ui_settings::StPickKind;
         let Some(st) = &mut self.settings else { return };
@@ -561,18 +583,6 @@ impl Ui {
                 }
                 st.pick = None;
                 self.chime = st.chime.clone();
-                self.acts.push(Act::ChimeSet);
-            }
-            StPickKind::DefaultTime => {
-                let (mut hh, mut mm) = crate::evui::parse_hhmm(&st.default_time).unwrap_or((9, 0));
-                if v >= 100 {
-                    mm = (v - 100).min(55) as u32;
-                    st.pick = None;
-                } else {
-                    hh = (v as u32).min(23);
-                }
-                st.default_time = format!("{:02}:{:02}", hh, mm);
-                self.default_time = st.default_time.clone();
                 self.acts.push(Act::ChimeSet);
             }
         }
@@ -612,11 +622,11 @@ impl Ui {
         if let Some(st) = &mut self.settings {
             st.geo_failed = self.geo_failed;
             st.auto_start = self.auto_start;
+            st.tray_icon = self.tray_icon;
             st.ev_on = self.events_on;
             st.ev_count = self.ev_count;
             st.ev_mem = self.ev_mem.clone();
             st.chime = self.chime.clone();
-            st.default_time = self.default_time.clone();
         }
         self.settings_anim.fire(self.now);
         self.search_due = None;

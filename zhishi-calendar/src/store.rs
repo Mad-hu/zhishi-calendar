@@ -40,6 +40,9 @@ pub struct SavedConfig {
     /// 全天事项默认提醒时刻（未设置时沿用旧值/09:00）
     #[serde(default)]
     pub default_time: Option<String>,
+    /// 系统托盘图标是否显示（默认 true；隐藏后仍可左键点任务栏时钟弹日历、右键时钟打开设置/退出）
+    #[serde(default)]
+    pub tray_icon: Option<bool>,
 }
 
 fn default_mode() -> String {
@@ -83,6 +86,7 @@ impl Default for SavedConfig {
             events_enabled: false,
             chime: crate::evui::ChimeCfg::default(),
             default_time: None,
+            tray_icon: None,
         }
     }
 }
@@ -120,7 +124,11 @@ fn resolve_dir() -> PathBuf {
         .and_then(|p| p.parent().map(|d| d.join("data")))
     {
         if ensure_writable(&portable) {
-            migrate_legacy(&legacy, &portable);
+            if let Some(exe_dir) = portable.parent() {
+                if should_migrate_legacy(exe_dir) {
+                    migrate_legacy(&legacy, &portable, exe_dir);
+                }
+            }
             return portable;
         }
     }
@@ -142,8 +150,31 @@ fn ensure_writable(dir: &Path) -> bool {
     }
 }
 
-/// 首次切到程序目录 `data\` 时，从旧版 %APPDATA% 目录复制配置与记事（旧文件保留作备份，不删除）。
-fn migrate_legacy(legacy: &Path, data: &Path) {
+/// 判断是否需要从旧版位置迁移数据到程序目录 `data\`：
+/// - 全新解压的便携包（目录旁没有旧插件数据、也不是覆盖安装的安装版）保持独立干净，**不拉取**系统里其它旧版 %APPDATA% 数据；
+/// - 老便携版升级（`plugins/zhishi-events/data.json` 就在程序目录旁）与 Inno Setup 安装版覆盖升级（同级有 `unins*.exe`）执行迁移；
+/// - 显式设置 `ZHISHI_MIGRATE_LEGACY=1` 可强制迁移。
+fn should_migrate_legacy(exe_dir: &Path) -> bool {
+    if std::env::var_os("ZHISHI_MIGRATE_LEGACY").is_some() {
+        return true;
+    }
+    if exe_dir.join("plugins").join("zhishi-events").join("data.json").is_file() {
+        return true;
+    }
+    if let Ok(entries) = std::fs::read_dir(exe_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with("unins") && name.ends_with(".exe") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 首次切到程序目录 `data\` 时，把属于当前程序的旧数据复制到 `data\`（旧文件保留作备份，不删除，已有新文件不覆盖）。
+/// `notes.json` 来源优先级：本程序目录旁老便携版 `plugins/zhishi-events/data.json` → 旧 `notes.json` → 旧 `%APPDATA%` 插件 `data.json`。
+fn migrate_legacy(legacy: &Path, data: &Path, exe_dir: &Path) {
     let _ = std::fs::create_dir_all(data);
     let new_cfg = data.join("config.json");
     let old_cfg = legacy.join("config.json");
@@ -152,12 +183,15 @@ fn migrate_legacy(legacy: &Path, data: &Path) {
     }
     let new_notes = data.join("notes.json");
     if !new_notes.exists() {
-        let old_plugin_notes = legacy.join("plugins").join("zhishi-events").join("data.json");
+        let local_plugin_notes = exe_dir.join("plugins").join("zhishi-events").join("data.json");
         let old_root_notes = legacy.join("notes.json");
-        if old_plugin_notes.is_file() {
-            let _ = std::fs::copy(&old_plugin_notes, &new_notes);
+        let old_plugin_notes = legacy.join("plugins").join("zhishi-events").join("data.json");
+        if local_plugin_notes.is_file() {
+            let _ = std::fs::copy(&local_plugin_notes, &new_notes);
         } else if old_root_notes.is_file() {
             let _ = std::fs::copy(&old_root_notes, &new_notes);
+        } else if old_plugin_notes.is_file() {
+            let _ = std::fs::copy(&old_plugin_notes, &new_notes);
         }
     }
 }
@@ -375,6 +409,74 @@ mod tests {
     }
 
     #[test]
+    fn tray_icon_defaults_and_merge() {
+        let root = tmp("tray_icon_merge");
+        let p = root.join("config.json");
+        // 默认：托盘图标 None（视为显示）
+        let def = SavedConfig::default();
+        assert_eq!(def.tray_icon, None);
+
+        // 部分字段写入不应丢失其它键，tray_icon 可正常合并
+        std::fs::write(&p, r#"{"tray_icon":false}"#).unwrap();
+        let merged = load_merge_from(&p, &def).unwrap();
+        assert_eq!(merged.tray_icon, Some(false));
+        assert_eq!(merged.theme, "system");
+
+        // 再次部分写入别的字段，tray_icon 保持 Some(false)
+        let p2 = root.join("config.json");
+        std::fs::write(&p2, r#"{"theme":"dark"}"#).unwrap();
+        let merged2 = load_merge_from(&p2, &merged).unwrap();
+        assert_eq!(merged2.tray_icon, Some(false));
+        assert_eq!(merged2.theme, "dark");
+    }
+
+    #[test]
+    fn fresh_portable_skips_appdata_migration() {
+        let root = tmp("fresh_portable_gate");
+        let legacy = root.join("appdata");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("config.json"), r#"{\"theme\":\"dark\"}"#).unwrap();
+        std::fs::write(legacy.join("notes.json"), r#"{\"v\":1,\"events\":[1]}"#).unwrap();
+        let exe_dir = root.join("portable_clean");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        assert!(!should_migrate_legacy(&exe_dir), "全新便携目录不应触发 APPDATA 迁移");
+
+        // 出现安装版卸载器 unins000.exe -> 视为老安装版覆盖升级，允许迁移
+        std::fs::write(exe_dir.join("unins000.exe"), b"").unwrap();
+        assert!(should_migrate_legacy(&exe_dir));
+
+        // 或者程序目录旁存在老便携插件 data.json -> 允许迁移
+        std::fs::remove_file(exe_dir.join("unins000.exe")).unwrap();
+        let local_old = exe_dir.join("plugins").join("zhishi-events");
+        std::fs::create_dir_all(&local_old).unwrap();
+        std::fs::write(local_old.join("data.json"), r#"{\"v\":1,\"events\":[{\"title\":\"local\"}]}"#).unwrap();
+        assert!(should_migrate_legacy(&exe_dir));
+
+        // 执行迁移时优先取本程序目录旁的老便携插件数据，而非 APPDATA 的旧数据
+        let data = exe_dir.join("data");
+        migrate_legacy(&legacy, &data, &exe_dir);
+        let notes = std::fs::read_to_string(data.join("notes.json")).unwrap();
+        assert!(notes.contains("local"), "应优先迁移本程序目录旁的旧插件数据: {notes}");
+    }
+
+    #[test]
+    fn legacy_root_notes_preferred_over_old_plugin() {
+        let root = tmp("mig_priority");
+        let legacy = root.join("appdata");
+        let exe_dir = root.join("app");
+        std::fs::create_dir_all(legacy.join("plugins").join("zhishi-events")).unwrap();
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::write(exe_dir.join("unins000.exe"), b"").unwrap();
+        std::fs::write(legacy.join("notes.json"), r#"{\"v\":1,\"events\":[{\"title\":\"root\"}]}"#).unwrap();
+        std::fs::write(legacy.join("plugins").join("zhishi-events").join("data.json"), r#"{\"v\":1,\"events\":[{\"title\":\"old_plugin\"}]}"#).unwrap();
+        assert!(should_migrate_legacy(&exe_dir));
+        let data = exe_dir.join("data");
+        migrate_legacy(&legacy, &data, &exe_dir);
+        let notes = std::fs::read_to_string(data.join("notes.json")).unwrap();
+        assert!(notes.contains("root"), "应优先取较新的 legacy/notes.json: {notes}");
+    }
+
+    #[test]
     fn migrate_legacy_copies_once() {
         let root = tmp("migrate");
         let legacy = root.join("appdata");
@@ -386,7 +488,7 @@ mod tests {
             r#"{"v":1,"events":[]}"#,
         )
         .unwrap();
-        migrate_legacy(&legacy, &data);
+        migrate_legacy(&legacy, &data, &root);
         assert_eq!(
             std::fs::read_to_string(data.join("config.json")).unwrap(),
             r#"{"theme":"dark"}"#
@@ -398,7 +500,7 @@ mod tests {
         // 新位置已有文件时不覆盖
         std::fs::write(data.join("config.json"), r#"{"theme":"light"}"#).unwrap();
         std::fs::write(data.join("notes.json"), r#"{"v":1,"events":[1]}"#).unwrap();
-        migrate_legacy(&legacy, &data);
+        migrate_legacy(&legacy, &data, &root);
         assert_eq!(
             std::fs::read_to_string(data.join("config.json")).unwrap(),
             r#"{"theme":"light"}"#

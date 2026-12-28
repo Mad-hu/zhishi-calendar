@@ -30,9 +30,9 @@
 - **「记事」插件（v1.1.8 新增，按需加载）**：待办 / 提醒 / 纪念日 / 备忘四类事项，支持农历日期与每天 / 每 N 天 / 每周 / 每月 / 每年 / 每小时周期重复、待办按次勾选完成；日历格子右上角显示未完成数徽标，悬停日期浮出当天事项清单，双击日期或点击徽标直达记事窗口。
 - **到点提醒与整点报时**：独立直角置顶提醒弹窗（稍后 10 分钟 / 完成 / 知道了）、响铃并发送 Windows 系统通知；整点报时可设时段与分钟，内置清脆钟声 / 叮咚 / 木质轻敲三种音色，支持 mp3/wav/m4a 本地自定义音频与试听/停止，全天事项默认提醒时刻可配。
 - **丝滑中文输入与多行编辑**：解决输入法组字消息密集导致的卡顿（按键响应 <1ms）；支持空格、退格/Delete、`Ctrl+A/C/X/V`、选区高亮与拖拽；备注框加高支持多行自动折行与回车换行，粘贴保留换行。
-- **开放数据 + 原生 AI skills（v1.1.8 新增）**：配置 `config.json` 与记事 `notes.json` 都是程序目录旁 `data\` 下的普通 UTF-8 JSON（不可写时回退 `%APPDATA%\ZhishiCalendar`）。外部修改约 1 秒热加载生效（配置支持只写部分字段深合并）；改坏 JSON 保留内存数据并在覆盖前自动备份 `*.external.bak`。随包附赠 `skills/zhishi-calendar/SKILL.md`（完整字段/枚举/周期说明）与 `scripts/zhishi_notes.py` 脚本，可直接交给 Claude Code / Cursor / WorkBuddy 等 AI 工具读写记事和自定义配置。
+- **开放数据 + 原生 AI skills（v1.1.8 新增）**：配置 `config.json` 与记事 `notes.json` 都是程序目录旁 `data\` 下的普通 UTF-8 JSON（不可写时回退 `%APPDATA%\ZhishiCalendar`）。后台不做自动文件轮询：用附带 `zhishi_notes.py` 写数据后脚本会自动发送系统广播消息 `ZhishiCalendarReload`「敲门」通知日历毫秒级重读配置与待办（多实例同时运行也都能收到；也可手动跑 `zhishi-calendar.exe --reload` 或 `zhishi_notes.py notify` 发信号）；不发信号时可在「设置 → 功能」分别点「重载配置」（只重读 `config.json`）/「重载待办数据」（只重读 `notes.json`）按钮，或重启日历生效（配置支持只写部分字段深合并）；改坏 JSON 保留内存数据并在覆盖前自动备份 `*.external.bak`。随包附赠 `skills/zhishi-calendar/SKILL.md`（完整字段/枚举/周期说明）与 `scripts/zhishi_notes.py` 脚本，可直接交给 Claude Code / Cursor / WorkBuddy 等 AI 工具读写记事和自定义配置。
 - **自动更新**：启动后后台检查版本、自动下载并校验；就绪后在关于页点击「立即更新」由更新助手完成替换与重启。
-- **设置与自启**：开机自动启动（默认开启，可在设置中关闭）；单实例常驻托盘，静默启动不弹窗。
+- **设置与自启**：开机自动启动（默认开启，可在设置中关闭）；系统托盘图标可在「设置 → 通用」开关（隐藏后仍可通过任务栏时钟左键/右键操作）；单实例常驻，静默启动不弹窗。
 
 ## 界面预览
 
@@ -110,7 +110,7 @@
 | 法定节假日 | 国务院办公厅 2026 / 2027 年放假安排 | 内置数据兜底；启动时如本地无缓存或未覆盖下一年，从本仓库 `data/holidays.json` 拉取一次并保存到本地，有数据不再重复请求 |
 | 软件更新 | GitHub Releases（`Mad-hu/zhishi-calendar`） | 启动后检查一次；下载后做 SHA-256 校验 |
 
-- 配置与记事仅保存在本机数据目录：默认是程序目录旁的 `data\`（安装版 `%LOCALAPPDATA%\Programs\ZhishiCalendar\data\`），不可写时回退 `%APPDATA%\ZhishiCalendar\`；`config.json` 存设置（天气模式、城市、开机自启、外观、布局、整点报时、插件开关），`notes.json` 存记事数据。
+- 配置与记事仅保存在本机数据目录：默认是程序目录旁的 `data\`（安装版 `%LOCALAPPDATA%\Programs\ZhishiCalendar\data\`），不可写时回退 `%APPDATA%\ZhishiCalendar\`；`config.json` 存设置（天气模式、城市、开机自启、托盘显隐、外观、布局、整点报时、插件开关），`notes.json` 存记事数据。全新解压的便携包使用独立干净的 `data\`，不会拉入其它旧版的 `%APPDATA%` 数据；老便携版升级（同级有旧 `plugins\zhishi-events\data.json`）与老安装版覆盖安装（同级有卸载器）会自动把旧数据复制进 `data\` 且不覆盖已有新文件。
 - 程序目录下的 `skills\zhishi-calendar\` 是给其他 AI 工具使用的技能说明（`SKILL.md`）与读写脚本（`scripts\zhishi_notes.py`），可复制到 AI 工具的技能目录或直接让它读取。
 - 缓存与下载文件位于 `%LOCALAPPDATA%\ZhishiCalendar\`：`wx\` 天气缓存、`holidays.json` 节假日缓存、`update\` 更新包与更新助手。
 - 不含广告、统计 SDK、埋点或账号系统；除获取天气 / 城市搜索 / 节假日 / 检查更新外不发起任何网络请求。
@@ -147,8 +147,15 @@ cargo build --release
 cd zhishi-calendar; cargo test --locked; cd ..
 cd zhishi-events; cargo test --locked; cd ..
 
-# 离屏渲染冒烟测试（51 个界面状态，不启动时钟钩子/不联网；需先完成 release 构建）
+# 离屏渲染冒烟测试（54 个界面状态，不启动时钟钩子/不联网；需先完成 release 构建）
 python tools\smoke.py
+
+# 真实进程 E2E 测试（拉起便携沙盒日历，覆盖托盘显隐、双重重载分离、AI 脚本+信号重载、
+# 记事窗口键盘/中文输入保存、报时试听关闭停声、横版双列点击、重启恢复与单实例唤醒）
+python tools\e2e_test.py --report dist/e2e-report.json
+
+# 发布门禁：Review + E2E 通过后生成签核文件，未通过 verify 的版本无法被 CI 发布
+python tools\release_gate.py verify --tag v1.1.9
 
 # 重新生成 README 展示截图（需要 pip install pillow）
 python tools\capture_screenshots.py
@@ -158,7 +165,8 @@ python tools\package.py
 ```
 
 `tools/package.py` 的产物在 `dist\`：`ZhishiCalendar-<版本>-windows-x64.zip`、`ZhishiCalendar-<版本>-Setup-x64.exe`、`SHA256SUMS.txt`、`update.json`。
-Inno Setup 路径可用环境变量 `INNO_SETUP_HOME` 指定，或安装到默认的 `Program Files\Inno Setup 7`；找不到时加 `--no-installer` 只打 zip。推送 `v*` 标签到 GitHub 会触发 `release.yml` 自动测试、打包并发布 Release（正文由 `tools/release_notes.py` 生成）。
+Inno Setup 路径可用环境变量 `INNO_SETUP_HOME` 指定，或安装到默认的 `Program Files\Inno Setup 7`；找不到时加 `--no-installer` 只打 zip。
+推送 `v*` 标签到 GitHub 会触发 `release.yml`，且受**发布门禁**保护：必须存在 `docs/release-gates/<tag>.json`（记录通过的 Code Review 结论、E2E 报告哈希与当前代码指纹 `code_digest`），且 tag 版本号与 `Cargo.toml`、`CHANGELOG.md` 一致；流水线先验证签核，再强制重跑单元测试、54 状态冒烟和完整 E2E，打包后再次带 CI 的 E2E 报告校验门禁，全部通过才调用 GitHub Release 发布（正文由 `tools/release_notes.py` 生成）。签核后若改动任何代码，门禁会要求重新 Review + E2E + 签核，杜绝未验证代码上线。
 
 ### 目录结构
 
@@ -169,9 +177,9 @@ zhishi-events/     「记事」插件 DLL（待办 / 提醒 / 纪念日 / 备忘
 skills/            给其他 AI 工具使用的数据读写技能（SKILL.md + scripts/zhishi_notes.py）
 installer/         Inno Setup 安装脚本与安装版使用说明
 data/              随仓库发布的在线数据（holidays.json：法定节假日）
-tools/             打包（package.py）、冒烟（smoke.py）、Release 说明（release_notes.py）与截图脚本
-docs/              README 截图与赞助二维码
-.github/workflows/ CI（三 crate 构建、单元测试、离屏冒烟）与 Release 自动发布工作流
+tools/             打包（package.py）、冒烟（smoke.py）、E2E（e2e_test.py）、发布门禁（release_gate.py）与说明/截图脚本
+docs/              README 截图、发布门禁签核记录（release-gates/）与赞助二维码
+.github/workflows/ CI（三 crate 构建、单测、冒烟、E2E）与带发布门禁的 Release 自动发布工作流
 ```
 
 ### 调试环境变量
