@@ -393,8 +393,18 @@ class CalendarInstance:
         return None
 
     def click_hot(self, name: str, scope: str = "main", rel: tuple[float, float] | None = None) -> None:
-        """真实鼠标点击指定热区；设置页中若按钮在可视裁剪区外先滚轮滚动至可见。"""
+        """真实鼠标点击指定热区；主面板若因记事窗抢焦自动收起则先按用户习惯唤醒主面板，再滚动至可见位置。"""
         if scope == "main":
+            s0 = self.snapshot()
+            if name == "SettingsBtn" and s0.get("settings_open") and s0.get("visible") and self.find_hot("StTab(Features)", s0):
+                return  # 设置页已经处于打开可见状态
+            if not s0.get("visible") or not user32.IsWindowVisible(int(s0.get("hwnd") or 0)):
+                # 模拟真实用户点任务栏时钟弹出日历面板（走完整 show_panel 逻辑，而非绕过模型直接 ShowWindow）
+                broadcast_named_msg("ZhishiCalendarShow")
+                self.wait_until(
+                    lambda st: st.get("visible") and user32.IsWindowVisible(int(st.get("hwnd") or 0)),
+                    timeout=5.0, desc="唤醒主面板并可见",
+                )
             # 热区随帧末重绘生成，先等待目标热区在最新快照中出现再点击
             try:
                 s = self.wait_until(lambda st: self.find_hot(name, st) is not None, timeout=4.0, desc=f"热区 {name} 出现")
@@ -439,9 +449,9 @@ class CalendarInstance:
         if NATIVE_INPUT:
             pt = wintypes.POINT(px, py)
             user32.ClientToScreen(hwnd, ctypes.byref(pt))
-            # 确保目标窗口置顶到最前，避免真实鼠标点击被其它窗口遮挡
+            # 确保目标窗口置顶到最前，避免真实鼠标点击被其它窗口遮挡（窗口本身须已由业务 show 流程正常显示）
             user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
-            user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)  # HWND_TOPMOST, NOMOVE|NOSIZE|SHOWWINDOW
+            user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002)  # HWND_TOPMOST, NOMOVE|NOSIZE
             user32.SetForegroundWindow(hwnd)
             user32.BringWindowToTop(hwnd)
             time.sleep(0.06)

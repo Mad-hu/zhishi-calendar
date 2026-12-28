@@ -2,13 +2,13 @@
   "schema_version": 1,
   "tag": "v1.1.9",
   "version": "1.1.9",
-  "created_at": "2026-12-28T13:04:03+00:00",
-  "code_digest": "43df8350b1205072fdbec7bfaf6eeba4896b9f5aa16141b56f2a33a4b7f89c33",
+  "created_at": "2026-12-28T13:09:50+00:00",
+  "code_digest": "665cb4ffadd2024b7b34afdc3685c9e0aa29a584f287398dae8f4c3b7eabc8e6",
   "digest_file_count": 54,
   "review": {
     "status": "passed",
     "reviewer": "AI Agent (Code Review)",
-    "summary": "二轮复审修复测试观测快照一致性问题：移除 handle_message 入口早于绘制的快照导出，改为帧末步进与主面板/记事窗口重绘后统一导出，消除 settings_open 与 hots 跨帧不一致；E2E click_hot 增加热区出现轮询。上轮远端真实 SendInput 已通过前 12 项（含记事窗口真实鼠标键盘中英文输入、托盘真实增删、双通道信号重载），本轮本地 E2E 16/16、54 状态离屏冒烟、26 项单测全部通过。",
+    "summary": "三轮复审定位到远端 CI 第 13 项失败的完整证据链（最后快照 visible=False、settings_open=True）：记事窗口真实鼠标聚焦触发主面板正常的 WM_ACTIVATE 失焦自动收起，随后脚本用 SetWindowPos(SWP_SHOWWINDOW) 绕过业务 show_panel 直点齿轮，导致模型与窗口可见性错位。按真实用户习惯修复 E2E：主面板不可见时先通过 ZhishiCalendarShow 走正常 show_panel 唤醒并确认可见再点击，且移除 SWP_SHOWWINDOW 绕过逻辑。本地 E2E 16/16 全过。",
     "findings_fixed": [
       "多实例下 AutoReset 命名事件只唤醒一个且常驻监听线程句柄不释放 -> 重构为 RegisterWindowMessage 广播 ZhishiCalendarReload，移除监听线程与句柄",
       "报时试听过程中关闭报时开关或外部重载关闭报时未停止声音 -> Act::ChimeSet 与 apply_cfg 统一 stop_bg_audio 并复位 sound_playing",
@@ -18,17 +18,17 @@
       "远端 CI 真实桌面会话暴露 E2E SendInput 分支 ctypes 数组重复括号调用 TypeError（本地沙盒只覆盖 window_messages 分支）-> 修复 (_INPUT*1)(...) 构造并校验 SendInput 返回值，支持 ZHISHI_E2E_INPUT 指定输入模式，记事输入前显式点击标题输入框热区确保键盘焦点",
       "远端真实 SendInput 回归至第 13 项发现 ZHISHI_STATE_DUMP 在 handle_message 入口先于绘制导出快照，出现 settings_open=true 但 hots 仍是主面板旧热区的跨帧不一致 -> 改为仅在帧末（本帧步进与主面板/记事窗口重绘完成后）统一导出快照，同时 click_hot 增加热区出现短轮询"
     ],
-    "reviewed_at": "2026-12-28T13:04:03+00:00"
+    "reviewed_at": "2026-12-28T13:09:50+00:00"
   },
   "e2e": {
     "status": "passed",
     "passed": 16,
     "failed": 0,
     "skipped": 0,
-    "duration_sec": 28.03,
+    "duration_sec": 28.01,
     "input_mode": "window_messages",
-    "report_sha256": "a8e6f26f782cd6d63c2854dba1abae3cd7a562c3f3aa27a6d1f8df94b95321bb",
-    "finished_at": "2026-12-28T21:03:49",
+    "report_sha256": "8a36cb2c5c7bd8be95f3fda66d63715b5795f916438b7128bd5b60726045030c",
+    "finished_at": "2026-12-28T21:09:50",
     "cases": [
       "cold_start",
       "show_panel",
