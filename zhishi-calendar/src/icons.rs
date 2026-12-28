@@ -93,6 +93,27 @@ pub static GEAR: Icon = Icon {
     ],
 };
 
+pub static PEN: Icon = Icon {
+    vb: 24.0,
+    shapes: &[
+        Shape { fill: None, stroke: Some(0u32), width: 1.8, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [4.0, 20.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [8.0, 20.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [19.5, 8.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [20.036, 7.964, 20.245, 7.183, 20.049, 6.451] },
+            Cmd { op: 2, v: [19.853, 5.719, 19.281, 5.147, 18.549, 4.951] },
+            Cmd { op: 2, v: [17.817, 4.755, 17.036, 4.964, 16.5, 5.5] },
+            Cmd { op: 1, v: [5.0, 17.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [5.0, 20.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 3, v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+        Shape { fill: None, stroke: Some(0u32), width: 1.8, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [14.5, 6.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [17.5, 9.5, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+    ],
+};
+
 pub static CLOSE: Icon = Icon {
     vb: 16.0,
     shapes: &[
@@ -320,6 +341,199 @@ pub static FACT_SUN: Icon = Icon {
             Cmd { op: 1, v: [8.0, 11.0, 0.0, 0.0, 0.0, 0.0] },
             Cmd { op: 0, v: [17.7, 9.6, 0.0, 0.0, 0.0, 0.0] },
             Cmd { op: 1, v: [16.0, 11.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+    ],
+};
+
+pub static CHECK: Icon = Icon {
+    vb: 24.0,
+    shapes: &[
+        Shape { fill: None, stroke: Some(0u32), width: 2.4, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [5.0, 12.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [9.5, 17.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [19.0, 7.5, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+    ],
+};
+
+pub static BELL: Icon = Icon {
+    vb: 24.0,
+    shapes: &[
+        Shape { fill: None, stroke: Some(0u32), width: 2.0, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [6.0, 16.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [6.0, 11.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [6.0, 7.686, 8.686, 5.0, 12.0, 5.0] },
+            Cmd { op: 2, v: [15.314, 5.0, 18.0, 7.686, 18.0, 11.0] },
+            Cmd { op: 1, v: [18.0, 16.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [19.5, 18.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [4.5, 18.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 3, v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+        Shape { fill: None, stroke: Some(0u32), width: 2.0, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [10.0, 20.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [10.358, 21.282, 11.14, 21.783, 12.0, 21.783] },
+            Cmd { op: 2, v: [12.86, 21.783, 13.642, 21.282, 14.0, 20.5] },
+        ] },
+    ],
+};
+
+pub static HEART: Icon = Icon {
+    vb: 24.0,
+    shapes: &[
+        Shape { fill: Some(0u32), stroke: None, width: 1.0, round_cap: false, round_join: false, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [12.0, 20.6, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [12.0, 20.6, 4.2, 15.8, 4.2, 10.2] },
+            Cmd { op: 2, v: [4.323, 8.415, 5.449, 6.854, 7.105, 6.175] },
+            Cmd { op: 2, v: [8.761, 5.495, 10.659, 5.815, 12.0, 7.0] },
+            Cmd { op: 2, v: [13.341, 5.815, 15.239, 5.495, 16.895, 6.175] },
+            Cmd { op: 2, v: [18.551, 6.854, 19.677, 8.415, 19.8, 10.2] },
+            Cmd { op: 2, v: [19.8, 15.8, 12.0, 20.6, 12.0, 20.6] },
+            Cmd { op: 3, v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+    ],
+};
+
+pub static NOTE: Icon = Icon {
+    vb: 24.0,
+    shapes: &[
+        Shape { fill: None, stroke: Some(0u32), width: 2.0, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [7.5, 4.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [16.5, 4.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [18.157, 4.5, 19.5, 5.843, 19.5, 7.5] },
+            Cmd { op: 1, v: [19.5, 16.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [19.5, 18.157, 18.157, 19.5, 16.5, 19.5] },
+            Cmd { op: 1, v: [7.5, 19.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [5.843, 19.5, 4.5, 18.157, 4.5, 16.5] },
+            Cmd { op: 1, v: [4.5, 7.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [4.5, 5.843, 5.843, 4.5, 7.5, 4.5] },
+            Cmd { op: 3, v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+        Shape { fill: None, stroke: Some(0u32), width: 2.0, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [8.5, 9.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [15.5, 9.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 0, v: [8.5, 13.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [15.5, 13.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 0, v: [8.5, 16.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [13.0, 16.5, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+    ],
+};
+
+pub static TODO_LIST: Icon = Icon {
+    vb: 24.0,
+    shapes: &[
+        Shape { fill: Some(0u32), stroke: None, width: 2.2, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [6.6, 6.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [6.6, 7.273, 5.973, 7.9, 5.2, 7.9] },
+            Cmd { op: 2, v: [4.427, 7.9, 3.8, 7.273, 3.8, 6.5] },
+            Cmd { op: 2, v: [3.8, 5.727, 4.427, 5.1, 5.2, 5.1] },
+            Cmd { op: 2, v: [5.973, 5.1, 6.6, 5.727, 6.6, 6.5] },
+            Cmd { op: 3, v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+        Shape { fill: Some(0u32), stroke: None, width: 2.2, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [6.6, 12.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [6.6, 12.773, 5.973, 13.4, 5.2, 13.4] },
+            Cmd { op: 2, v: [4.427, 13.4, 3.8, 12.773, 3.8, 12.0] },
+            Cmd { op: 2, v: [3.8, 11.227, 4.427, 10.6, 5.2, 10.6] },
+            Cmd { op: 2, v: [5.973, 10.6, 6.6, 11.227, 6.6, 12.0] },
+            Cmd { op: 3, v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+        Shape { fill: Some(0u32), stroke: None, width: 2.2, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [6.6, 17.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [6.6, 18.273, 5.973, 18.9, 5.2, 18.9] },
+            Cmd { op: 2, v: [4.427, 18.9, 3.8, 18.273, 3.8, 17.5] },
+            Cmd { op: 2, v: [3.8, 16.727, 4.427, 16.1, 5.2, 16.1] },
+            Cmd { op: 2, v: [5.973, 16.1, 6.6, 16.727, 6.6, 17.5] },
+            Cmd { op: 3, v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+        Shape { fill: None, stroke: Some(0u32), width: 2.2, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [9.4, 6.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [18.8, 6.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 0, v: [9.4, 12.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [18.8, 12.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 0, v: [9.4, 17.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [16.2, 17.5, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+    ],
+};
+
+pub static MEMO: Icon = Icon {
+    vb: 24.0,
+    shapes: &[
+        Shape { fill: None, stroke: Some(0u32), width: 1.9, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [13.5, 3.8, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [6.8, 3.8, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [5.7, 3.8, 4.8, 4.7, 4.8, 5.8] },
+            Cmd { op: 1, v: [4.8, 18.2, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [4.8, 19.3, 5.7, 20.2, 6.8, 20.2] },
+            Cmd { op: 1, v: [17.2, 20.2, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [18.3, 20.2, 19.2, 19.3, 19.2, 18.2] },
+            Cmd { op: 1, v: [19.2, 9.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 3, v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+        Shape { fill: None, stroke: Some(0u32), width: 1.9, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [13.5, 3.8, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [13.5, 9.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [19.2, 9.5, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+        Shape { fill: None, stroke: Some(0u32), width: 1.9, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [8.8, 13.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [15.2, 13.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 0, v: [8.8, 16.2, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [13.0, 16.2, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+    ],
+};
+
+pub static PLUS: Icon = Icon {
+    vb: 24.0,
+    shapes: &[
+        Shape { fill: None, stroke: Some(0u32), width: 2.2, round_cap: true, round_join: false, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [12.0, 5.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [12.0, 19.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 0, v: [5.0, 12.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [19.0, 12.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+    ],
+};
+
+pub static TRASH: Icon = Icon {
+    vb: 24.0,
+    shapes: &[
+        Shape { fill: None, stroke: Some(0u32), width: 1.9, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [4.0, 7.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [20.0, 7.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 0, v: [9.0, 7.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [9.0, 5.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [15.0, 5.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [15.0, 7.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 0, v: [6.5, 7.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [7.5, 19.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [16.5, 19.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [17.5, 7.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 0, v: [10.0, 11.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [10.0, 16.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 0, v: [14.0, 11.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [14.0, 16.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+    ],
+};
+
+pub static CLOCK: Icon = Icon {
+    vb: 24.0,
+    shapes: &[
+        Shape { fill: None, stroke: Some(0u32), width: 2.0, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [20.2, 12.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 2, v: [20.2, 16.529, 16.529, 20.2, 12.0, 20.2] },
+            Cmd { op: 2, v: [7.471, 20.2, 3.8, 16.529, 3.8, 12.0] },
+            Cmd { op: 2, v: [3.8, 7.471, 7.471, 3.8, 12.0, 3.8] },
+            Cmd { op: 2, v: [16.529, 3.8, 20.2, 7.471, 20.2, 12.0] },
+            Cmd { op: 3, v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ] },
+        Shape { fill: None, stroke: Some(0u32), width: 2.0, round_cap: true, round_join: true, opacity: 1.0, cmds: &[
+            Cmd { op: 0, v: [12.0, 7.5, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [12.0, 12.0, 0.0, 0.0, 0.0, 0.0] },
+            Cmd { op: 1, v: [15.0, 14.0, 0.0, 0.0, 0.0, 0.0] },
         ] },
     ],
 };

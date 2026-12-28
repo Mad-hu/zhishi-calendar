@@ -1,14 +1,24 @@
+**简体中文** · [English](README.en.md)
+
 # 知时日历
 
-一款轻量的 Windows 桌面日历小工具：接管任务栏时钟，点击右下角时间即可弹出月历、农历节气、法定节假日、黄历与实时天气。
+点击任务栏时钟即弹出的轻量桌面日历：**农历节气 · 法定节假日 · 黄历 · 实时天气 · 待办与到点提醒 · 整点报时**，还能把数据交给你的 AI 工具读写。
 
-**Windows 10 / 11 x64 · Rust · 无广告 · 无账号 · 无统计 · MIT 开源**
+**Windows 10 / 11 x64 · Rust 原生轻量（单目录几 MB） · 无广告 · 无账号 · 无统计 · MIT 开源**
+
+[![Release](https://img.shields.io/github/v/release/Mad-hu/zhishi-calendar?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/Mad-hu/zhishi-calendar/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-blue)](https://github.com/Mad-hu/zhishi-calendar/releases)
+[![Language](https://img.shields.io/badge/language-Rust-orange)](https://www.rust-lang.org/)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > 欢迎联系定制：功能、界面或同类型 Windows 桌面工具定制，联系方式见 [定制与合作](#定制与合作)。
 
 <p align="center">
-  <img src="docs/screenshots/main.png" width="360" alt="知时日历主面板">
+  <img src="docs/screenshots/main.png" width="310" alt="知时日历浅色主面板">
+  &nbsp;&nbsp;
+  <img src="docs/screenshots/main-dark.png" width="310" alt="知时日历深色主面板">
 </p>
+<p align="center"><sub>浅色 / 深色主题实时跟随系统，支持竖版与左右横版两种布局</sub></p>
 
 ## 功能
 
@@ -16,16 +26,33 @@
 - **月历**：公历 / 农历对照、二十四节气、法定节假日「休 / 班」角标（跨月日期同样显示）、年月快速选择。
 - **黄历**：宜忌、值神、冲煞、纳音、胎神、星宿、彭祖百忌等。
 - **天气**：实况 + 逐时 / 7 天预报；支持自动定位或指定城市搜索，鼠标悬停天气卡展开详情。数据来自 Open-Meteo（备用 wttr.in），无需 API Key；本地缓存上次结果，离线也能查看并标注为上次数据。
-- **深色模式**：外观可选「自动 / 浅色 / 深色」，自动跟随 Windows 深浅色设置实时切换。
-- **布局**：设置里可选「自动 / 竖版 / 左右」并立即生效；自动时屏幕高度不足（如 1366×768 高缩放）切换为左右布局——左列时间与黄历，右列完整月历。左右布局下设置页同样保持横向宽度并分两列显示（左「通用」、右「天气位置」），窗口高度随内容自适应，内容多时仍可用滚轮滚动；横版悬停天气卡与详情弹窗均为横向布局、在面板内显示，不改变窗口尺寸。
+- **双布局 + 深浅色**：竖版与「左右横版」（左列时间与黄历、右列月历）可一键切换；屏幕高度不足时自动切横版，横版设置页双列自适应。外观自动跟随 Windows 深浅色。
+- **「记事」插件（v1.1.8 新增，按需加载）**：待办 / 提醒 / 纪念日 / 备忘四类事项，支持农历日期与每天 / 每 N 天 / 每周 / 每月 / 每年 / 每小时周期重复、待办按次勾选完成；日历格子右上角显示未完成数徽标，悬停日期浮出当天事项清单，双击日期或点击徽标直达记事窗口。
+- **到点提醒与整点报时**：独立直角置顶提醒弹窗（稍后 10 分钟 / 完成 / 知道了）、响铃并发送 Windows 系统通知；整点报时可设时段与分钟，内置清脆钟声 / 叮咚 / 木质轻敲三种音色，支持 mp3/wav/m4a 本地自定义音频与试听/停止，全天事项默认提醒时刻可配。
+- **丝滑中文输入与多行编辑**：解决输入法组字消息密集导致的卡顿（按键响应 <1ms）；支持空格、退格/Delete、`Ctrl+A/C/X/V`、选区高亮与拖拽；备注框加高支持多行自动折行与回车换行，粘贴保留换行。
+- **开放数据 + 原生 AI skills（v1.1.8 新增）**：配置 `config.json` 与记事 `notes.json` 都是程序目录旁 `data\` 下的普通 UTF-8 JSON（不可写时回退 `%APPDATA%\ZhishiCalendar`）。外部修改约 1 秒热加载生效（配置支持只写部分字段深合并）；改坏 JSON 保留内存数据并在覆盖前自动备份 `*.external.bak`。随包附赠 `skills/zhishi-calendar/SKILL.md`（完整字段/枚举/周期说明）与 `scripts/zhishi_notes.py` 脚本，可直接交给 Claude Code / Cursor / WorkBuddy 等 AI 工具读写记事和自定义配置。
 - **自动更新**：启动后后台检查版本、自动下载并校验；就绪后在关于页点击「立即更新」由更新助手完成替换与重启。
 - **设置与自启**：开机自动启动（默认开启，可在设置中关闭）；单实例常驻托盘，静默启动不弹窗。
 
-## 预览
+## 界面预览
 
-| 天气悬停卡 | 天气详情 | 关于 / 项目主页 |
+**「记事」与提醒（v1.1.8）**
+
+| 记事列表：四类专属图标 · 逾期/周期标签 · 完成按钮 | 新建记事：多行备注自动折行与回车换行 |
+| :-: | :-: |
+| <img src="docs/screenshots/events-list.png" width="340" alt="记事列表"> | <img src="docs/screenshots/events-edit.png" width="340" alt="新建记事多行备注"> |
+
+**日历与记事联动 · 到点提醒弹窗**
+
+| 日历悬停当天事项清单 | 直角到点提醒弹窗 |
+| :-: | :-: |
+| <img src="docs/screenshots/evtip.png" width="290" alt="日历悬停记事气泡"> | <img src="docs/screenshots/reminder-popup.png" width="340" alt="到点提醒弹窗"> |
+
+**设置与天气详情**
+
+| 设置 → 功能：插件开关 · 报时音色 · 打开数据/技能 | 左右横版布局 | 天气详情 |
 | :-: | :-: | :-: |
-| <img src="docs/screenshots/weather-hover.png" width="250"> | <img src="docs/screenshots/weather-detail.png" width="310"> | <img src="docs/screenshots/about.png" width="250"> |
+| <img src="docs/screenshots/settings-features.png" width="250" alt="功能设置页"> | <img src="docs/screenshots/landscape.png" width="360" alt="左右横版布局"> | <img src="docs/screenshots/weather-detail.png" width="260" alt="天气详情"> |
 
 ## 下载安装
 
@@ -41,7 +68,7 @@
 **方式二：便携版 zip**
 
 1. 下载 `ZhishiCalendar-<版本>-windows-x64.zip` 并解压；
-2. 保持 `zhishi-calendar.exe` 与 `zhishi_clock.dll` 在同一目录，双击运行；
+2. 保持解压后的完整目录结构（`zhishi-calendar.exe`、`zhishi_clock.dll`、`plugins\` 记事插件、`skills\` AI 技能文档）原样在一起，双击运行即可；
 3. 便携版同样支持自动更新（替换当前目录下的文件，请确保目录有写入权限）。
 
 其他说明：
@@ -60,6 +87,9 @@
 | 右键任务栏时间 / 托盘图标 | 显示日历 / 设置… / 退出 |
 | 点击面板外部 | 自动收起面板 |
 | 鼠标悬停天气区域 | 展开天气卡片；点击「查看详情」打开天气弹窗 |
+| 设置 → 功能 → 记事开关 | 启用 / 关闭「记事」插件（关闭即卸载 DLL，不占内存） |
+| 双击日期 / 点击格子右上角数字徽标 / 标题栏 ✎ | 打开记事窗口（双击具体日期可直接新建该日事项） |
+| 记事窗输入框快捷键 | `Enter` 保存（备注框内为换行）；`Esc` 取消/返回；`Ctrl+A/C/X/V` 全选复制剪切粘贴；`Shift+方向键` 扩选；鼠标拖拽选区 |
 | 设置 → 常规设置 → 外观 | 自动（跟随系统）/ 浅色 / 深色 |
 | 设置 → 常规设置 → 布局 | 自动 / 竖版 / 左右（立即生效并记住偏好） |
 | 设置 → 天气位置旁「?」 | 鼠标悬停查看天气来源与定位说明 |
@@ -80,7 +110,8 @@
 | 法定节假日 | 国务院办公厅 2026 / 2027 年放假安排 | 内置数据兜底；启动时如本地无缓存或未覆盖下一年，从本仓库 `data/holidays.json` 拉取一次并保存到本地，有数据不再重复请求 |
 | 软件更新 | GitHub Releases（`Mad-hu/zhishi-calendar`） | 启动后检查一次；下载后做 SHA-256 校验 |
 
-- 所有配置仅保存在本机 `%APPDATA%\ZhishiCalendar\config.json`（天气模式、城市、开机自启、外观偏好、布局偏好）。
+- 配置与记事仅保存在本机数据目录：默认是程序目录旁的 `data\`（安装版 `%LOCALAPPDATA%\Programs\ZhishiCalendar\data\`），不可写时回退 `%APPDATA%\ZhishiCalendar\`；`config.json` 存设置（天气模式、城市、开机自启、外观、布局、整点报时、插件开关），`notes.json` 存记事数据。
+- 程序目录下的 `skills\zhishi-calendar\` 是给其他 AI 工具使用的技能说明（`SKILL.md`）与读写脚本（`scripts\zhishi_notes.py`），可复制到 AI 工具的技能目录或直接让它读取。
 - 缓存与下载文件位于 `%LOCALAPPDATA%\ZhishiCalendar\`：`wx\` 天气缓存、`holidays.json` 节假日缓存、`update\` 更新包与更新助手。
 - 不含广告、统计 SDK、埋点或账号系统；除获取天气 / 城市搜索 / 节假日 / 检查更新外不发起任何网络请求。
 - 「开机自动启动」通过当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 实现，可随时在设置中关闭。
@@ -94,42 +125,53 @@
 cd zhishi-clock
 cargo build --release
 
-# 2. 构建主程序（生成 zhishi-calendar.exe）
+# 2. 构建「记事」插件（生成 zhishi_events.dll，发布包内名为 zhishi-events.dll）
+cd ..\zhishi-events
+cargo build --release
+
+# 3. 构建主程序（生成 zhishi-calendar.exe）
 cd ..\zhishi-calendar
 cargo build --release
 
-# 3. 把两个产物放到同一目录后运行
+# 4. 运行目录组织：
+#    zhishi-calendar.exe + zhishi_clock.dll 同级；zhishi_events.dll 放 plugins\zhishi-events.dll；
+#    需要记事功能时把 skills\ 也复制到 exe 同级（或设置 ZHISHI_EVENTS_DLL 指定插件路径）
 ```
 
-产物位于 `zhishi-clock\target\release\zhishi_clock.dll` 与 `zhishi-calendar\target\release\zhishi-calendar.exe`。
+产物位于 `zhishi-clock\target\release\zhishi_clock.dll`、`zhishi-events\target\release\zhishi_events.dll` 与 `zhishi-calendar\target\release\zhishi-calendar.exe`。也可以直接用打包脚本一键构建并组装（见下）。
 
 ### 测试与打包
 
 ```powershell
-# 单元测试（版本比较、更新清单解析、天气解析、节假日数据等）
-cd zhishi-calendar
-cargo test --locked
+# 主程序与记事插件单元测试
+cd zhishi-calendar; cargo test --locked; cd ..
+cd zhishi-events; cargo test --locked; cd ..
 
-# 离屏渲染冒烟测试（8 个界面状态，不启动时钟/不联网）
+# 离屏渲染冒烟测试（51 个界面状态，不启动时钟钩子/不联网；需先完成 release 构建）
 python tools\smoke.py
+
+# 重新生成 README 展示截图（需要 pip install pillow）
+python tools\capture_screenshots.py
 
 # 打包：zip + SHA256SUMS.txt + update.json + Inno Setup 安装包（需安装 Inno Setup 6.5+ / 7）
 python tools\package.py
 ```
 
 `tools/package.py` 的产物在 `dist\`：`ZhishiCalendar-<版本>-windows-x64.zip`、`ZhishiCalendar-<版本>-Setup-x64.exe`、`SHA256SUMS.txt`、`update.json`。
-Inno Setup 路径可用环境变量 `INNO_SETUP_HOME` 指定，或安装到默认的 `Program Files\Inno Setup 7`；找不到时加 `--no-installer` 只打 zip。
+Inno Setup 路径可用环境变量 `INNO_SETUP_HOME` 指定，或安装到默认的 `Program Files\Inno Setup 7`；找不到时加 `--no-installer` 只打 zip。推送 `v*` 标签到 GitHub 会触发 `release.yml` 自动测试、打包并发布 Release（正文由 `tools/release_notes.py` 生成）。
 
 ### 目录结构
 
 ```
 zhishi-calendar/   主程序：windows-rs 自绘界面、日历数据、天气、更新与托盘交互
 zhishi-clock/      任务栏时钟注入 DLL（SetWindowsHookEx + 子类化时钟窗口）
+zhishi-events/     「记事」插件 DLL（待办 / 提醒 / 纪念日 / 备忘、农历与周期重复）
+skills/            给其他 AI 工具使用的数据读写技能（SKILL.md + scripts/zhishi_notes.py）
 installer/         Inno Setup 安装脚本与安装版使用说明
 data/              随仓库发布的在线数据（holidays.json：法定节假日）
-tools/             打包（package.py）、冒烟（smoke.py）、图标与收款码处理脚本
+tools/             打包（package.py）、冒烟（smoke.py）、Release 说明（release_notes.py）与截图脚本
 docs/              README 截图与赞助二维码
-.github/workflows/ CI（fmt / clippy / test / 冒烟）与 Release 发布工作流
+.github/workflows/ CI（三 crate 构建、单元测试、离屏冒烟）与 Release 自动发布工作流
 ```
 
 ### 调试环境变量
@@ -138,7 +180,8 @@ docs/              README 截图与赞助二维码
 | --- | --- |
 | `ZHISHI_SHOW=1` | 启动后立即显示面板（默认静默） |
 | `ZHISHI_MOCK=1` | 使用固定天气数据，便于离线调试 |
-| `ZHISHI_DATA=<dir>` | 改用指定目录保存配置与缓存（不读写真实 `%APPDATA%`，跳过开机启动写入） |
+| `ZHISHI_DATA=<dir>` | 改用指定数据 / 缓存目录（不读写真实数据目录，跳过开机启动写入） |
+| `ZHISHI_OPEN_EVENTS=1` | 启动后立即打开记事窗口（测试 / 调试） |
 | `ZHISHI_NOW="2026-12-25 09:30:00"` | 固定当前时间（用于离屏截图） |
 | `ZHISHI_STATE=ok\|hover\|wxw\|settings\|about\|...` | 配合 `ZHISHI_CAPTURE` 指定离屏渲染状态 |
 | `ZHISHI_THEME=light\|dark` | 截图使用的主题（默认浅色） |
@@ -149,6 +192,8 @@ docs/              README 截图与赞助二维码
 | `ZHISHI_NO_UPDATE=1` | 启动时不检查更新（测试用） |
 | `ZHISHI_NO_HOLIDAY=1` | 启动时不拉取在线节假日（测试用） |
 | `ZHISHI_CLOCK_DLL=path.dll` | 指定时钟 DLL 路径 |
+| `ZHISHI_EVENTS=1` | 离屏截图时加载记事插件并填充徽标（配合 `ZHISHI_DATA`） |
+| `ZHISHI_EVENTS_DLL=path.dll` | 指定记事插件 DLL 路径（开发/测试用） |
 
 ## 定制与合作
 

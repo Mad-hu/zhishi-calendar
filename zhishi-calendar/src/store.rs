@@ -1,8 +1,15 @@
-//! 配置持久化：%APPDATA%\ZhishiCalendar\config.json（天气模式 + 指定城市 + 开机启动偏好），
+//! 配置持久化：`config.json`（天气模式 + 指定城市 + 外观/布局 + 报时与提醒 + 插件开关），
 //! 以及 HKCU\...\Run 开机启动项读写。
+//!
+//! 配置与记事数据放在「数据目录」（见 [`dir`]）：默认是程序目录下的 `data\`
+//! （`config.json` / `notes.json` 直接可见、可手动改，也方便配合 skills 让 AI 工具读写）；
+//! 程序目录不可写时回退 `%APPDATA%\ZhishiCalendar`。设置 `ZHISHI_DATA` 时用它（测试/隔离实例）。
+//!
+//! 配置文件使用普通 JSON：程序保存设置时会整体重写，注释无法保留，因此不引入 JSON5。
 
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +31,15 @@ pub struct SavedConfig {
     /// 布局："auto"（默认，可用高度不足时切左右）| "portrait" | "landscape"
     #[serde(default = "default_layout")]
     pub layout: String,
+    /// 「记事」插件是否启用（默认关闭；关闭时不加载插件 DLL、不占内存）
+    #[serde(default)]
+    pub events_enabled: bool,
+    /// 整点报时配置（宿主独立维护，记事插件关闭时也可用）
+    #[serde(default)]
+    pub chime: crate::evui::ChimeCfg,
+    /// 全天事项默认提醒时刻（未设置时沿用旧值/09:00）
+    #[serde(default)]
+    pub default_time: Option<String>,
 }
 
 fn default_mode() -> String {
@@ -64,6 +80,9 @@ impl Default for SavedConfig {
             auto_start: None,
             theme: default_theme(),
             layout: default_layout(),
+            events_enabled: false,
+            chime: crate::evui::ChimeCfg::default(),
+            default_time: None,
         }
     }
 }
@@ -74,15 +93,90 @@ impl SavedConfig {
     }
 }
 
-/// 配置目录：%APPDATA%\ZhishiCalendar；设置 ZHISHI_DATA 时改用它（测试实例与真实实例隔离）。
-pub fn dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("ZHISHI_DATA") {
-        return PathBuf::from(d);
-    }
+/// 旧版配置目录：%APPDATA%\ZhishiCalendar（数据目录不可写时的回退位置，也作为迁移来源）。
+fn legacy_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("ZhishiCalendar")
+}
+
+/// 数据目录（配置、记事数据、技能文档的载体）：
+/// 1. 环境变量 `ZHISHI_DATA`；
+/// 2. 程序目录下的 `data\`（可创建并写入时；首次使用会把旧版 %APPDATA% 里的配置与记事复制过来）；
+/// 3. 回退 `%APPDATA%\ZhishiCalendar`（程序装在只读目录、无法在程序目录旁写数据时）。
+pub fn dir() -> PathBuf {
+    static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+    DATA_DIR.get_or_init(resolve_dir).clone()
+}
+
+fn resolve_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("ZHISHI_DATA") {
+        return PathBuf::from(d);
+    }
+    let legacy = legacy_dir();
+    if let Some(portable) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("data")))
+    {
+        if ensure_writable(&portable) {
+            migrate_legacy(&legacy, &portable);
+            return portable;
+        }
+    }
+    legacy
+}
+
+/// 确认目录可创建并实际可写（Program Files 等只读位置会失败，用于回退到 AppData）。
+fn ensure_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".write-probe");
+    match std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 首次切到程序目录 `data\` 时，从旧版 %APPDATA% 目录复制配置与记事（旧文件保留作备份，不删除）。
+fn migrate_legacy(legacy: &Path, data: &Path) {
+    let _ = std::fs::create_dir_all(data);
+    let new_cfg = data.join("config.json");
+    let old_cfg = legacy.join("config.json");
+    if !new_cfg.exists() && old_cfg.is_file() {
+        let _ = std::fs::copy(&old_cfg, &new_cfg);
+    }
+    let new_notes = data.join("notes.json");
+    if !new_notes.exists() {
+        let old_plugin_notes = legacy.join("plugins").join("zhishi-events").join("data.json");
+        let old_root_notes = legacy.join("notes.json");
+        if old_plugin_notes.is_file() {
+            let _ = std::fs::copy(&old_plugin_notes, &new_notes);
+        } else if old_root_notes.is_file() {
+            let _ = std::fs::copy(&old_root_notes, &new_notes);
+        }
+    }
+}
+
+/// 配置文件路径（`<数据目录>\config.json`）。
+pub fn config_path() -> PathBuf {
+    dir().join("config.json")
+}
+
+/// 记事数据文件路径（`<数据目录>\notes.json`，供记事插件与外部工具共同读写）。
+pub fn notes_path() -> PathBuf {
+    dir().join("notes.json")
+}
+
+/// 文件指纹（修改时间纳秒 + 长度），用于发现手动 / 外部工具对配置或记事的修改。
+pub fn file_sig(path: &Path) -> Option<(u128, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((mtime, md.len()))
 }
 
 /// 缓存目录：%LOCALAPPDATA%\ZhishiCalendar（更新包、天气/节假日缓存）；设置 ZHISHI_DATA 时共用该目录。
@@ -96,24 +190,83 @@ pub fn cache_dir() -> PathBuf {
     base.join("ZhishiCalendar")
 }
 
-fn file() -> PathBuf {
-    dir().join("config.json")
+/// 严格读取并解析配置（容忍 UTF-8 BOM）；文件缺失或 JSON 不合法时返回错误。
+pub fn load_strict() -> Result<SavedConfig, String> {
+    let raw = std::fs::read(config_path()).map_err(|e| e.to_string())?;
+    let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+    let mut cfg = serde_json::from_slice::<SavedConfig>(raw).map_err(|e| e.to_string())?;
+    // 兼容旧配置（仅有 chime.file 时迁移进 chime.files）并校正取值范围
+    cfg.chime.normalize();
+    Ok(cfg)
 }
 
+/// 读取配置；文件损坏时先备份为 `config.json.invalid.bak` 再回退默认值，避免被下一次保存静默覆盖。
 pub fn load() -> SavedConfig {
-    std::fs::read(file())
-        .ok()
-        .and_then(|b| serde_json::from_slice::<SavedConfig>(&b).ok())
-        .unwrap_or_default()
+    match load_strict() {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            let path = config_path();
+            if path.is_file() {
+                let _ = std::fs::copy(&path, dir().join("config.json.invalid.bak"));
+            }
+            SavedConfig::default()
+        }
+    }
 }
 
+/// 深合并：对象逐键合并（外部工具只写了部分字段时，未写的字段沿用现有值），其它类型直接覆盖。
+fn merge_value(base: &mut serde_json::Value, over: serde_json::Value) {
+    match (base, over) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(o)) => {
+            for (k, v) in o {
+                match b.get_mut(&k) {
+                    Some(slot) => merge_value(slot, v),
+                    None => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, v) => *slot = v,
+    }
+}
+
+/// 读取指定配置文件并与 `base` 逐字段合并（容忍 UTF-8 BOM）。
+pub fn load_merge_from(path: &Path, base: &SavedConfig) -> Result<SavedConfig, String> {
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+    let v: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    if !v.is_object() {
+        return Err("config.json 根节点必须是 JSON 对象".into());
+    }
+    let mut merged = serde_json::to_value(base).map_err(|e| e.to_string())?;
+    merge_value(&mut merged, v);
+    let mut cfg: SavedConfig = serde_json::from_value(merged).map_err(|e| e.to_string())?;
+    cfg.chime.normalize();
+    Ok(cfg)
+}
+
+/// 读取配置并与 `base` 逐字段合并（容忍 UTF-8 BOM）。
+/// 用于热加载外部修改：只写了部分字段的 `config.json` 也可以安全生效，未写的字段保持现有值。
+pub fn load_merge(base: &SavedConfig) -> Result<SavedConfig, String> {
+    load_merge_from(&config_path(), base)
+}
+
+/// 原子写出配置（先写临时文件再替换），避免外部工具/热加载读到半截文件。
+/// 若磁盘上的配置文件已被外部改坏（无法解析），先备份为 `config.json.external.bak` 再覆盖。
 pub fn save(cfg: &SavedConfig) {
     let d = dir();
     if std::fs::create_dir_all(&d).is_err() {
         return;
     }
-    if let Ok(b) = serde_json::to_vec_pretty(cfg) {
-        let _ = std::fs::write(file(), b);
+    let Ok(b) = serde_json::to_vec_pretty(cfg) else { return };
+    let path = config_path();
+    if path.is_file() && load_strict().is_err() {
+        let _ = std::fs::copy(&path, d.join("config.json.external.bak"));
+    }
+    let tmp = d.join(format!("config.json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &b).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -208,4 +361,91 @@ pub fn system_dark_theme() -> bool {
     let rc = unsafe { RegQueryValueExW(h, name.as_ptr(), std::ptr::null_mut(), &mut ty, &mut val as *mut u32 as *mut u8, &mut cb) };
     unsafe { RegCloseKey(h) };
     rc == 0 && ty == 4 /*REG_DWORD*/ && val == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("zhishi-store-{}", name));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn migrate_legacy_copies_once() {
+        let root = tmp("migrate");
+        let legacy = root.join("appdata");
+        let data = root.join("data");
+        std::fs::create_dir_all(legacy.join("plugins").join("zhishi-events")).unwrap();
+        std::fs::write(legacy.join("config.json"), r#"{"theme":"dark"}"#).unwrap();
+        std::fs::write(
+            legacy.join("plugins").join("zhishi-events").join("data.json"),
+            r#"{"v":1,"events":[]}"#,
+        )
+        .unwrap();
+        migrate_legacy(&legacy, &data);
+        assert_eq!(
+            std::fs::read_to_string(data.join("config.json")).unwrap(),
+            r#"{"theme":"dark"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("notes.json")).unwrap(),
+            r#"{"v":1,"events":[]}"#
+        );
+        // 新位置已有文件时不覆盖
+        std::fs::write(data.join("config.json"), r#"{"theme":"light"}"#).unwrap();
+        std::fs::write(data.join("notes.json"), r#"{"v":1,"events":[1]}"#).unwrap();
+        migrate_legacy(&legacy, &data);
+        assert_eq!(
+            std::fs::read_to_string(data.join("config.json")).unwrap(),
+            r#"{"theme":"light"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("notes.json")).unwrap(),
+            r#"{"v":1,"events":[1]}"#
+        );
+        // 旧位置文件保留作备份
+        assert!(legacy.join("config.json").is_file());
+        assert!(legacy.join("plugins").join("zhishi-events").join("data.json").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_merge_partial_and_bom() {
+        let root = tmp("merge");
+        let path = root.join("config.json");
+        let base = SavedConfig {
+            theme: "dark".into(),
+            events_enabled: true,
+            chime: crate::evui::ChimeCfg {
+                on: true,
+                sound: "bell".into(),
+                from: 8,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // 只写部分字段 + BOM：未写的字段沿用 base，嵌套对象也逐键合并
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(br#"{"layout":"landscape","chime":{"sound":"wood"}}"#);
+        std::fs::write(&path, raw).unwrap();
+        let cfg = load_merge_from(&path, &base).unwrap();
+        assert_eq!(cfg.layout, "landscape");
+        assert_eq!(cfg.theme, "dark");
+        assert!(cfg.events_enabled);
+        assert_eq!(cfg.chime.sound, "wood");
+        assert!(cfg.chime.on);
+        assert_eq!(cfg.chime.from, 8);
+        // 类型错误 / 非对象 / 语法错误 → Err（调用方保留内存配置）
+        std::fs::write(&path, br#"{"theme":123}"#).unwrap();
+        assert!(load_merge_from(&path, &base).is_err());
+        std::fs::write(&path, b"[]").unwrap();
+        assert!(load_merge_from(&path, &base).is_err());
+        std::fs::write(&path, b"{oops").unwrap();
+        assert!(load_merge_from(&path, &base).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

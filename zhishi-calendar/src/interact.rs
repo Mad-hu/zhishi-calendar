@@ -12,6 +12,8 @@ use crate::ui_wx::WxTab;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hot {
     Titlebar,
+    /// 标题栏「记事」入口（插件启用时显示在设置齿轮左侧）
+    EventsBtn,
     SettingsBtn,
     CloseBtn,
     WxTrigger,
@@ -32,7 +34,7 @@ pub enum Hot {
     PickerNav(i32),
     PickerCell(usize),
     SettingsBg,
-    StBack,
+    StClose,
     StTab(StTab),
     Opt(WxMode),
     StChip(usize),
@@ -51,6 +53,30 @@ pub enum Hot {
     Layout(u8),
     /// 「天气位置」旁问号：悬停显示说明气泡
     Help,
+    /// 设置→功能：记事插件开关
+    StEvSw,
+    /// 设置→功能：报时与提醒开关 / 时段下拉 / 音色 / 试听 / 自定义音频 / 全天提醒时刻下拉
+    StChimeSw,
+    StChimeFrom,
+    StChimeTo,
+    StChimeSound(u8),
+    /// 自定义音频音色 chip（索引对应 Settings.chime.files）
+    StChimeCustom(usize),
+    /// 自定义音频 chip 右上角删除 X（弹出二次确认）
+    StChimeCustomDel(usize),
+    StChimeTest,
+    StChimeFile,
+    StDefTime,
+    /// 设置→功能：打开数据目录 / 打开 AI 技能说明
+    StDataDir,
+    StSkills,
+    /// 删除自定义音频二次确认：遮罩 / 取消 / 确认删除
+    StDelMask,
+    StDelCancel,
+    StDelOk,
+    /// 功能页选择弹层：遮罩（点空白/关闭）与选项（0..=23 小时；100+m 分钟）
+    StPickMask,
+    StPickVal(u16),
 }
 
 /// 需要宿主（窗口 / 网络 / 持久化）处理的动作。
@@ -79,6 +105,22 @@ pub enum Act {
     SetTheme(u8),
     /// 切换布局（0=自动 1=竖版 2=左右）
     SetLayout(u8),
+    /// 启用 / 关闭记事插件（加载或卸载 DLL，并持久化偏好）
+    SetEventsEnabled(bool),
+    /// 打开记事独立窗口（标题栏 ✎ / 双击日期 / 徽标 / 右键菜单）
+    OpenEvents,
+    /// 整点报时与全天默认提醒时刻变更（写入宿主配置）
+    ChimeSet,
+    /// 试听整点报时音色（chime / bell / wood / custom）；播放中再次触发为停止
+    ChimeTest(String),
+    /// 停止试听（关闭设置页或切走功能标签时）
+    StopAudio,
+    /// 选择本地自定义提示音（打开系统文件选择框）
+    ChimePickFile,
+    /// 用资源管理器打开数据目录（config.json / notes.json / skills）
+    OpenDataDir,
+    /// 打开 AI 技能说明（skills\zhishi-calendar\SKILL.md）
+    OpenSkills,
 }
 
 impl Ui {
@@ -238,6 +280,7 @@ impl Ui {
                     self.open_modal();
                 }
             }
+            Hot::EventsBtn => self.acts.push(Act::OpenEvents),
             Hot::SettingsBtn => self.open_settings(),
             Hot::CloseBtn => self.acts.push(Act::CloseWindow),
             Hot::WxTrigger => {
@@ -278,6 +321,10 @@ impl Ui {
                 if let Some(c) = self.cells.get(i) {
                     let d = c.date;
                     self.select_date(d);
+                    // 点在格子右上角数字徽标上 → 直接打开记事窗口
+                    if self.events_on && self.badge_at(self.pointer.0, self.pointer.1) == Some(crate::ui::day_key(d)) {
+                        self.acts.push(Act::OpenEvents);
+                    }
                 }
             }
             Hot::PickerNav(d) => {
@@ -303,13 +350,18 @@ impl Ui {
                     }
                 }
             }
-            Hot::StBack => self.close_settings(),
+            Hot::StClose => self.close_settings(),
             Hot::StTab(t) => {
+                let mut stop_audio = false;
                 if let Some(st) = &mut self.settings {
                     if st.tab != t {
+                        stop_audio = st.tab == StTab::Features;
                         st.tab = t;
                         st.scroll = 0.0;
                     }
+                }
+                if stop_audio {
+                    self.acts.push(Act::StopAudio);
                 }
             }
             Hot::Opt(mode) => self.click_mode(mode),
@@ -325,6 +377,8 @@ impl Ui {
                 }
             }
             Hot::RepoLink => self.acts.push(Act::OpenRepo),
+            Hot::StDataDir => self.acts.push(Act::OpenDataDir),
+            Hot::StSkills => self.acts.push(Act::OpenSkills),
             Hot::UpdateAction => self.acts.push(Act::UpdateAction),
             Hot::Theme(i) => {
                 if self.theme != i {
@@ -337,6 +391,93 @@ impl Ui {
                     self.layout = i;
                     self.acts.push(Act::SetLayout(i));
                 }
+            }
+            Hot::StEvSw => {
+                let v = !self.events_on;
+                self.events_on = v;
+                if let Some(st) = &mut self.settings {
+                    st.ev_on = v;
+                }
+                self.acts.push(Act::SetEventsEnabled(v));
+            }
+            Hot::StChimeSw => {
+                if let Some(st) = &mut self.settings {
+                    st.chime.on = !st.chime.on;
+                    self.chime = st.chime.clone();
+                    self.acts.push(Act::ChimeSet);
+                }
+            }
+            Hot::StChimeFrom => {
+                if let Some(st) = &mut self.settings {
+                    st.pick = Some(crate::ui_settings::StPickKind::StartHour);
+                }
+            }
+            Hot::StChimeTo => {
+                if let Some(st) = &mut self.settings {
+                    st.pick = Some(crate::ui_settings::StPickKind::EndHour);
+                }
+            }
+            Hot::StDefTime => {
+                if let Some(st) = &mut self.settings {
+                    st.pick = Some(crate::ui_settings::StPickKind::DefaultTime);
+                }
+            }
+            Hot::StPickMask => {
+                if let Some(st) = &mut self.settings {
+                    st.pick = None;
+                }
+            }
+            Hot::StPickVal(v) => self.click_pick_val(v),
+            Hot::StChimeSound(idx) => {
+                if let Some(st) = &mut self.settings {
+                    let s = match idx {
+                        1 => "bell",
+                        2 => "wood",
+                        _ => "chime",
+                    };
+                    st.chime.sound = s.to_string();
+                    self.chime = st.chime.clone();
+                    self.acts.push(Act::ChimeSet);
+                }
+            }
+            Hot::StChimeCustom(i) => {
+                if let Some(st) = &mut self.settings {
+                    if let Some(path) = st.chime.files.get(i).cloned() {
+                        st.chime.sound = "custom".into();
+                        st.chime.file = path;
+                        self.chime = st.chime.clone();
+                        self.acts.push(Act::ChimeSet);
+                    }
+                }
+            }
+            Hot::StChimeCustomDel(i) => {
+                if let Some(st) = &mut self.settings {
+                    if let Some(path) = st.chime.files.get(i).cloned() {
+                        st.confirm_del = Some(path);
+                    }
+                }
+            }
+            Hot::StDelMask | Hot::StDelCancel => {
+                if let Some(st) = &mut self.settings {
+                    st.confirm_del = None;
+                }
+            }
+            Hot::StDelOk => {
+                if let Some(st) = &mut self.settings {
+                    if let Some(path) = st.confirm_del.take() {
+                        st.chime.remove_file(&path);
+                        self.chime = st.chime.clone();
+                        self.acts.push(Act::ChimeSet);
+                    }
+                }
+            }
+            Hot::StChimeTest => {
+                if let Some(st) = &self.settings {
+                    self.acts.push(Act::ChimeTest(st.chime.sound.clone()));
+                }
+            }
+            Hot::StChimeFile => {
+                self.acts.push(Act::ChimePickFile);
             }
         }
 
@@ -396,6 +537,47 @@ impl Ui {
         self.acts.push(Act::PickChip(i));
     }
 
+    /// 功能页选择弹层点选：时段小时 / 全天提醒时刻（小时保持打开，选分钟自动收起）。
+    fn click_pick_val(&mut self, v: u16) {
+        use crate::ui_settings::StPickKind;
+        let Some(st) = &mut self.settings else { return };
+        let Some(kind) = st.pick else { return };
+        match kind {
+            StPickKind::StartHour => {
+                let h = (v as u32).min(23);
+                st.chime.from = h;
+                if st.chime.to <= st.chime.from {
+                    st.chime.to = (st.chime.from + 1).min(24);
+                }
+                st.pick = None;
+                self.chime = st.chime.clone();
+                self.acts.push(Act::ChimeSet);
+            }
+            StPickKind::EndHour => {
+                let h = (v as u32).clamp(1, 24);
+                st.chime.to = h;
+                if st.chime.to <= st.chime.from {
+                    st.chime.from = st.chime.to.saturating_sub(1).min(23);
+                }
+                st.pick = None;
+                self.chime = st.chime.clone();
+                self.acts.push(Act::ChimeSet);
+            }
+            StPickKind::DefaultTime => {
+                let (mut hh, mut mm) = crate::evui::parse_hhmm(&st.default_time).unwrap_or((9, 0));
+                if v >= 100 {
+                    mm = (v - 100).min(55) as u32;
+                    st.pick = None;
+                } else {
+                    hh = (v as u32).min(23);
+                }
+                st.default_time = format!("{:02}:{:02}", hh, mm);
+                self.default_time = st.default_time.clone();
+                self.acts.push(Act::ChimeSet);
+            }
+        }
+    }
+
     fn focus_input(&mut self) {
         if let Some(st) = &mut self.settings {
             st.focus = true;
@@ -430,6 +612,11 @@ impl Ui {
         if let Some(st) = &mut self.settings {
             st.geo_failed = self.geo_failed;
             st.auto_start = self.auto_start;
+            st.ev_on = self.events_on;
+            st.ev_count = self.ev_count;
+            st.ev_mem = self.ev_mem.clone();
+            st.chime = self.chime.clone();
+            st.default_time = self.default_time.clone();
         }
         self.settings_anim.fire(self.now);
         self.search_due = None;
@@ -440,7 +627,7 @@ impl Ui {
     pub fn settings_wheel(&mut self, delta: f32) -> bool {
         let max = self.settings_max_scroll.get();
         let Some(st) = &mut self.settings else { return false };
-        if max <= 0.5 {
+        if st.pick.is_some() || st.confirm_del.is_some() || max <= 0.5 {
             return true;
         }
         let next = (st.scroll - delta * 0.35).clamp(0.0, max);
@@ -452,6 +639,9 @@ impl Ui {
     }
 
     pub fn close_settings(&mut self) {
+        if self.settings.is_some() {
+            self.acts.push(Act::StopAudio);
+        }
         self.settings = None;
         self.search_due = None;
     }
@@ -593,6 +783,16 @@ impl Ui {
             if self.wxw.is_some() {
                 self.close_modal();
                 return true;
+            }
+            if let Some(st) = &mut self.settings {
+                if st.confirm_del.is_some() {
+                    st.confirm_del = None;
+                    return true;
+                }
+                if st.pick.is_some() {
+                    st.pick = None;
+                    return true;
+                }
             }
             if self.settings.is_some() {
                 self.close_settings();

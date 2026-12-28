@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布/重传的 tag（如 v1.1.0，需已存在）"
+        description: "要发布/重传的 tag（如 v1.1.8，需已存在）"
         required: true
 
 permissions:
@@ -42,10 +42,15 @@ jobs:
         with:
           workspaces: |
             zhishi-clock -> target
+            zhishi-events -> target
             zhishi-calendar -> target
 
       - name: Build clock DLL
         working-directory: zhishi-clock
+        run: cargo build --release --locked
+
+      - name: Build events plugin DLL
+        working-directory: zhishi-events
         run: cargo build --release --locked
 
       - name: Build calendar EXE
@@ -54,6 +59,10 @@ jobs:
 
       - name: Unit tests
         working-directory: zhishi-calendar
+        run: cargo test --locked
+
+      - name: Unit tests (events plugin)
+        working-directory: zhishi-events
         run: cargo test --locked
 
       - name: Render smoke test
@@ -78,11 +87,17 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python tools/package.py --skip-build
 
+      - name: Prepare release notes
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/release_notes.py --tag "${{ steps.ver.outputs.tag }}" --out dist/release-notes.md
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: 知时日历 ${{ steps.ver.outputs.tag }}
+          body_path: dist/release-notes.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |

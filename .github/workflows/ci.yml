@@ -25,10 +25,15 @@ jobs:
         with:
           workspaces: |
             zhishi-clock -> target
+            zhishi-events -> target
             zhishi-calendar -> target
 
       - name: Build clock DLL
         working-directory: zhishi-clock
+        run: cargo build --release --locked
+
+      - name: Build events plugin DLL
+        working-directory: zhishi-events
         run: cargo build --release --locked
 
       - name: Build calendar EXE
@@ -37,6 +42,10 @@ jobs:
 
       - name: Unit tests
         working-directory: zhishi-calendar
+        run: cargo test --locked
+
+      - name: Unit tests (events plugin)
+        working-directory: zhishi-events
         run: cargo test --locked
 
       - name: Offscreen render smoke test

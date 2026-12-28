@@ -32,6 +32,11 @@ pub const WEIGHT_MEDIUM: FontWeight = FontWeight(500);
 pub const WEIGHT_SEMI: FontWeight = FontWeight(600);
 pub const WEIGHT_BOLD: FontWeight = FontWeight::BOLD;
 
+/// `YYYY-MM-DD` 日期键（与记事插件 JSON 的日期键一致）。
+pub fn day_key(d: Date) -> String {
+    format!("{:04}-{:02}-{:02}", d.y, d.m, d.d)
+}
+
 // ---------------------------------------------------------------------------
 // 状态
 // ---------------------------------------------------------------------------
@@ -64,6 +69,16 @@ pub struct WxModal {
     pub tab: WxTab,
     pub anim: OneShot,
     pub spin: Option<f64>,
+}
+
+/// 日历格子悬停气泡：当天事项摘要（由宿主向插件查询后填充）。
+#[derive(Clone, Debug)]
+pub struct EvTip {
+    pub date: Date,
+    pub open_count: usize,
+    pub done_count: usize,
+    /// (标题, 类型, 时间)
+    pub items: Vec<(String, String, String)>,
 }
 
 #[derive(Clone)]
@@ -116,6 +131,26 @@ pub struct Ui {
     pub geo_failed: bool,
     /// 开机自动启动开关（与设置项同步）
     pub auto_start: bool,
+    /// 「记事」插件是否已启用并成功加载
+    pub events_on: bool,
+    /// 插件运行状态说明（设置→功能 展示，如「已加载 · 约 603 KB」/「未加载 · 0 占用」）
+    pub ev_mem: String,
+    /// 插件内的记事条数
+    pub ev_count: usize,
+    /// 日历格子右上角徽标：`YYYY-MM-DD` → 当天未完成记事数
+    pub ev_counts: std::collections::HashMap<String, u32>,
+    /// 当前悬停日期的事项气泡内容（无则不显示）
+    pub ev_tip: Option<EvTip>,
+    /// 格子徽标命中区（绘制时刷新）：(日期键, 矩形)
+    pub ev_badge_rects: RefCell<Vec<(String, Rect)>>,
+    /// 整点报时配置（设置→功能）
+    pub chime: crate::evui::ChimeCfg,
+    /// 提示音试听正在播放（设置→功能 试听按钮显示「停止」）
+    pub sound_playing: bool,
+    /// 试听播放截止时刻（`now` 时间轴，秒）
+    pub sound_until: f64,
+    /// 全天事项默认提醒时刻 `HH:MM`
+    pub default_time: String,
     /// 自动更新状态（关于页「软件更新」行与标题栏提示点）
     pub update: UpdateUi,
     /// 外观偏好：0=跟随系统 1=浅色 2=深色
@@ -172,6 +207,16 @@ impl Ui {
             city_name: "北京".into(),
             geo_failed: false,
             auto_start: true,
+            events_on: false,
+            ev_mem: "未加载 · 0 占用".into(),
+            ev_count: 0,
+            ev_counts: std::collections::HashMap::new(),
+            ev_tip: None,
+            ev_badge_rects: RefCell::new(Vec::new()),
+            chime: crate::evui::ChimeCfg::default(),
+            sound_playing: false,
+            sound_until: 0.0,
+            default_time: "09:00".into(),
             update: UpdateUi::Idle,
             theme: 0,
             layout: 0,
@@ -200,6 +245,17 @@ impl Ui {
         } else {
             PANEL_W
         }
+    }
+
+    /// 坐标是否落在某天的记事数字徽标热区内；命中时返回日期键。
+    pub fn badge_at(&self, x: f32, y: f32) -> Option<String> {
+        let rects = self.ev_badge_rects.borrow();
+        for (k, r) in rects.iter().rev() {
+            if x >= r.left && y >= r.top && x < r.right && y < r.bottom {
+                return Some(k.clone());
+            }
+        }
+        None
     }
 
     /// 重新计算与日期/视图/选中相关的所有显示文本（耗时约几十毫秒，仅在状态变化时调用）。
@@ -361,6 +417,11 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
         p.set_alpha(1.0);
     }
 
+    // 记事悬停气泡（z-index 55：覆盖日历，位于设置/弹窗之下）
+    if ui.settings.is_none() && ui.wxw.is_none() {
+        draw_ev_tip(p, s, ui, pw, ph);
+    }
+
     // 设置覆盖层（z-index 50）
     if let Some(st) = &ui.settings {
         let se = ui.settings_anim.eased(ui.now);
@@ -439,8 +500,9 @@ fn draw_panel_bg(p: &Painter, s: &DrawingSession, w: f32, h: f32) {
 }
 
 fn draw_titlebar(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32) {
-    // 空白标题栏可拖动（先登记，按钮后登记以覆盖）
-    ui.add_hot(Hot::Titlebar, 14.0, 12.0, pw - 84.0, 30.0);
+    // 空白标题栏可拖动（先登记，按钮后登记以覆盖；插件开启时腾出 ✎ 入口位置）
+    let drag_w = pw - 84.0 - if ui.events_on { 34.0 } else { 0.0 };
+    ui.add_hot(Hot::Titlebar, 14.0, 12.0, drag_w, 30.0);
     let gx = pw - 70.0;
     let cx = pw - 38.0;
 
@@ -448,6 +510,17 @@ fn draw_titlebar(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32) {
     let nw = p.text(s, 18.0, 17.25, "知时日历", &name, pal().text);
     let ver = Ts::new(10.5, WEIGHT_NORMAL, 0.0).ls(0.2);
     p.text(s, 18.0 + nw + 6.0, 19.25, concat!("v", env!("CARGO_PKG_VERSION")), &ver, pal().text3);
+
+    // 记事入口（笔图标：仅在插件成功加载时显示，位于设置齿轮左侧）
+    if ui.events_on {
+        let px = gx - 34.0;
+        ui.add_hot(Hot::EventsBtn, px, 11.0, 32.0, 28.0);
+        let eh = ui.ham(Hot::EventsBtn);
+        if eh > 0.001 {
+            p.fill_rrect(s, px, 11.0, 32.0, 28.0, 7.0, pal().hover(0.06 * eh));
+        }
+        p.icon(s, &icons::PEN, px + 8.5, 11.0 + 6.5, 15.0, mix(pal().text2, pal().text, eh));
+    }
 
     // 设置（齿轮 16×16）
     ui.add_hot(Hot::SettingsBtn, gx, 11.0, 32.0, 28.0);
@@ -534,6 +607,7 @@ fn draw_hero(p: &Painter, s: &DrawingSession, ui: &Ui) {
 }
 
 fn draw_calendar(p: &Painter, s: &DrawingSession, ui: &Ui) {
+    ui.ev_badge_rects.borrow_mut().clear();
     // 日历头部：年月按钮 + 导航
     let head_y = 128.5f32;
     let btn_top = head_y + 2.0; // 130.5
@@ -677,7 +751,35 @@ fn draw_calendar(p: &Painter, s: &DrawingSession, ui: &Ui) {
         let sub_ts = if !cell.out && cell.kind == SubKind::Month { &t_sub_bold } else { &t_sub };
         p.text_center(s, x + cw / 2.0, y + 24.5, &cell.sub, sub_ts, sub_color);
 
-        // 休 / 班 角标
+        // 记事徽标：格子右上角数字 = 当天未完成记事数（超过 9 显示 9+）
+        let badge = ui.ev_counts.get(&day_key(cell.date)).copied().unwrap_or(0);
+        if badge > 0 {
+            let txt = if badge > 9 { "9+".to_string() } else { badge.to_string() };
+            let t_badge = Ts::new(8.5, WEIGHT_BOLD, 8.5).tab();
+            let tw = p.text_width(&t_badge, &txt);
+            let bw = (tw + 6.0).max(14.0);
+            let bh = 13.0f32;
+            let bx = x + cw - 2.0 - bw;
+            let by = y + 2.0;
+            let th = p.text_height(&t_badge);
+            let ty = by + (bh - th) / 2.0;
+            ui.ev_badge_rects.borrow_mut().push((day_key(cell.date), Rect::from_xywh(bx, by, bw, bh)));
+            if cell.today {
+                p.fill_rrect(s, bx, by, bw, bh, 6.5, WHITE);
+                p.text_center(s, bx + bw / 2.0, ty, &txt, &t_badge, pal().accent_text);
+            } else {
+                let bg = if cell.out {
+                    let c = pal().accent;
+                    ColorF::new(c.r, c.g, c.b, c.a * 0.55)
+                } else {
+                    pal().accent
+                };
+                p.fill_rrect(s, bx, by, bw, bh, 6.5, bg);
+                p.text_center(s, bx + bw / 2.0, ty, &txt, &t_badge, WHITE);
+            }
+        }
+
+        // 休 / 班 角标（有记事徽标时让位到左上角，避免重叠）
         if let Some(rest) = cell.tag {
             let mut color = if cell.today {
                 WHITE
@@ -690,9 +792,96 @@ fn draw_calendar(p: &Painter, s: &DrawingSession, ui: &Ui) {
             if cell.out {
                 color = ColorF::new(color.r, color.g, color.b, color.a * 0.55);
             }
-            p.text_right(s, x + cw - 3.0, y + 4.0, if rest { "休" } else { "班" }, &t_tag, color);
+            if badge > 0 {
+                p.text(s, x + 3.0, y + 4.0, if rest { "休" } else { "班" }, &t_tag, color);
+            } else {
+                p.text_right(s, x + cw - 3.0, y + 4.0, if rest { "休" } else { "班" }, &t_tag, color);
+            }
         }
     }
+}
+
+/// 日历格子悬停气泡：显示当天未完成事项清单（最多 5 条），自动避让面板边缘。
+fn draw_ev_tip(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32) {
+    let Some(Hot::Cell(idx)) = ui.hover else { return };
+    let Some(tip) = &ui.ev_tip else { return };
+    let Some(cell) = ui.cells.get(idx) else { return };
+    if cell.date != tip.date || tip.open_count == 0 {
+        return;
+    }
+    let (dx, dy) = if ui.landscape { (PANEL_W, CAL_TOP_LAND - 128.5) } else { (0.0, 0.0) };
+    let col_w = 344.0 / 7.0;
+    let col = (idx % 7) as f32;
+    let row = (idx / 7) as f32;
+    let cx0 = dx + 14.0 + col * col_w;
+    let cy0 = dy + 186.5 + row * 44.0;
+    let cell_cx = cx0 + col_w / 2.0;
+
+    let shown = tip.items.len().min(5);
+    let more = tip.open_count.saturating_sub(shown);
+    let w = 238.0f32;
+    let mut h = 12.0 + 20.0 + shown as f32 * 20.0;
+    if more > 0 {
+        h += 17.0;
+    }
+    if tip.done_count > 0 {
+        h += 17.0;
+    }
+    h += 17.0 + 10.0;
+
+    let x = (cell_cx - w / 2.0).clamp(8.0, (pw - 8.0 - w).max(8.0));
+    let below = cy0 + 42.0 + 5.0;
+    let y = if below + h <= ph - 8.0 { below } else { (cy0 - 5.0 - h).max(8.0) };
+
+    p.shadow_rrect(s, x, y, w, h, 12.0, 10.0, 5.0, pal().pop_shadow());
+    p.fill_rrect(s, x, y, w, h, 12.0, pal().surface);
+    p.inset_border(s, x, y, w, h, 12.0, pal().line(0.10), 1.0);
+
+    let t_head = Ts::new(12.0, WEIGHT_SEMI, 0.0);
+    let head = format!("{} · {} 项", ui.al_title.split(" · ").next().unwrap_or(""), tip.open_count);
+    let _ = head;
+    let title = format!(
+        "{}月{}日 {} · {} 项",
+        tip.date.m,
+        tip.date.d,
+        WEEK[tip.date.weekday_sun0() as usize],
+        tip.open_count
+    );
+    p.text(s, x + 12.0, y + 9.0, &title, &t_head, pal().text);
+    if tip.done_count > 0 {
+        let t_done = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
+        let dtxt = format!("已完成 {}", tip.done_count);
+        let dw = p.text_width(&t_done, &dtxt);
+        p.text_right(s, x + w - 12.0, y + 10.5, &dtxt, &t_done, pal().text3);
+        let _ = dw;
+    }
+    let mut ly = y + 31.0;
+    let t_item = Ts::new(11.5, WEIGHT_NORMAL, 0.0);
+    let t_meta = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
+    for (title, kind, time) in tip.items.iter().take(shown) {
+        p.fill_ellipse(s, x + 15.0, ly + 8.5, 3.0, 3.0, crate::evui::kind_color(kind));
+        let meta = if time.is_empty() {
+            crate::evui::kind_label(kind).to_string()
+        } else {
+            time.clone()
+        };
+        let mw = p.text_width(&t_meta, &meta);
+        p.text_trim(s, x + 23.0, ly + 1.0, (w - 36.0 - mw - 8.0).max(40.0), title, &t_item, pal().text);
+        p.text_right(s, x + w - 12.0, ly + 2.0, &meta, &t_meta, pal().text3);
+        ly += 20.0;
+    }
+    if more > 0 {
+        let t_more = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
+        p.text(s, x + 23.0, ly + 1.0, &format!("…还有 {} 项", more), &t_more, pal().text3);
+        ly += 17.0;
+    }
+    if tip.done_count > 0 {
+        let t_done = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
+        p.text(s, x + 23.0, ly + 1.0, &format!("今日已完成 {} 项", tip.done_count), &t_done, pal().text3);
+        ly += 17.0;
+    }
+    let t_foot = Ts::new(10.0, WEIGHT_NORMAL, 0.0);
+    p.text(s, x + 12.0, ly + 4.0, "点击右上角数字徽标打开记事窗口", &t_foot, pal().text3);
 }
 
 fn draw_almanac(p: &Painter, s: &DrawingSession, ui: &Ui) {

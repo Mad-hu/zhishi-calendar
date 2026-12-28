@@ -100,11 +100,13 @@ def main() -> None:
 
     if not args.skip_build:
         run(["cargo", "build", "--release", "--locked"], ROOT / "zhishi-clock")
+        run(["cargo", "build", "--release", "--locked"], ROOT / "zhishi-events")
         run(["cargo", "build", "--release", "--locked"], ROOT / "zhishi-calendar")
 
     exe = ROOT / "zhishi-calendar" / "target" / "release" / "zhishi-calendar.exe"
     dll = ROOT / "zhishi-clock" / "target" / "release" / "zhishi_clock.dll"
-    for p in (exe, dll):
+    events_dll = ROOT / "zhishi-events" / "target" / "release" / "zhishi_events.dll"
+    for p in (exe, dll, events_dll):
         if not p.is_file():
             sys.exit(f"缺少构建产物: {p}")
 
@@ -114,6 +116,14 @@ def main() -> None:
     STAGE.mkdir(parents=True)
     shutil.copy2(exe, STAGE / "zhishi-calendar.exe")
     shutil.copy2(dll, STAGE / "zhishi_clock.dll")
+    # 插件：按需加载，默认关闭（设置→功能 里开启）
+    plugins_stage = STAGE / "plugins"
+    plugins_stage.mkdir()
+    shutil.copy2(events_dll, plugins_stage / "zhishi-events.dll")
+    # AI 技能说明：让其他 AI 工具（Claude Code / Cursor / WorkBuddy 等）读取并安全编辑 notes.json、config.json
+    skills_src = ROOT / "skills"
+    if skills_src.is_dir():
+        shutil.copytree(skills_src, STAGE / "skills", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     shutil.copy2(ROOT / "installer" / "使用说明.txt", STAGE / "使用说明.txt")
     for name in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
         src = ROOT / name
@@ -128,8 +138,11 @@ def main() -> None:
         zip_path.unlink()
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.writestr("ZhishiCalendar/", b"")
-        for f in sorted(STAGE.iterdir()):
-            z.write(f, f"ZhishiCalendar/{f.name}")
+        for f in sorted(STAGE.rglob("*")):
+            if f.is_file():
+                z.write(f, "ZhishiCalendar/" + f.relative_to(STAGE).as_posix())
+            elif f.is_dir() and f != STAGE:
+                z.writestr("ZhishiCalendar/" + f.relative_to(STAGE).as_posix() + "/", b"")
     print(f"便携包: {zip_path.name}  {zip_path.stat().st_size} 字节")
 
     # 3) Inno Setup 安装包

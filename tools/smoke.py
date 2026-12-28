@@ -10,6 +10,7 @@ CI 中在构建 release 后运行；本地用于快速回归（不碰真实配�
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import struct
 import subprocess
@@ -50,7 +51,51 @@ CASES = [
     ("settings_help", None, "常规设置-问号说明气泡（左右布局）", {"ZHISHI_LAYOUT": "landscape"}),
     ("about", None, "关于页（左右布局）", {"ZHISHI_LAYOUT": "landscape"}),
     ("about", "ready", "关于页（左右布局，立即更新）", {"ZHISHI_LAYOUT": "landscape", "ZHISHI_UPDATE": "ready"}),
+    ("features", None, "功能设置（记事插件未启用）", {}),
+    ("features", None, "功能设置（记事插件已启用）", {"ZHISHI_EVENTS": "1"}),
+    ("ok", None, "主面板 + 记事徽标", {"ZHISHI_EVENTS": "1"}),
+    ("ok", None, "左右布局 + 记事徽标", {"ZHISHI_LAYOUT": "landscape", "ZHISHI_EVENTS": "1"}),
+    ("features", None, "功能设置（深色，已启用）", {"ZHISHI_THEME": "dark", "ZHISHI_EVENTS": "1"}),
+    ("features_hour", None, "功能设置-整点时段选择", {"ZHISHI_EVENTS": "1"}),
+    ("features_pick", None, "功能设置-全天提醒时刻选择", {"ZHISHI_EVENTS": "1"}),
+    ("features_pick", None, "功能设置-全天提醒时刻选择（深色）", {"ZHISHI_EVENTS": "1", "ZHISHI_THEME": "dark"}),
+    ("features_custom", None, "功能设置-自定义音频音色", {"ZHISHI_EVENTS": "1"}),
+    ("features_custom", None, "功能设置-自定义音频音色（深色）", {"ZHISHI_EVENTS": "1", "ZHISHI_THEME": "dark"}),
+    ("features_del", None, "功能设置-删除音频确认", {"ZHISHI_EVENTS": "1"}),
+    ("features_del", None, "功能设置-删除音频确认（深色）", {"ZHISHI_EVENTS": "1", "ZHISHI_THEME": "dark"}),
+    ("features_play", None, "功能设置-试听播放中显示停止", {"ZHISHI_EVENTS": "1"}),
+    ("features_play", None, "功能设置-试听播放中显示停止（深色）", {"ZHISHI_EVENTS": "1", "ZHISHI_THEME": "dark"}),
+    ("evwin", None, "记事窗口（列表）", {"ZHISHI_EVENTS": "1"}),
+    ("evnew", None, "记事窗口（新建表单）", {"ZHISHI_EVENTS": "1"}),
+    ("evpopup", None, "记事窗口（待办提醒弹窗）", {"ZHISHI_EVENTS": "1"}),
+    ("evchime", None, "记事窗口（整点报时弹窗）", {"ZHISHI_EVENTS": "1"}),
+    ("evconfirm", None, "记事窗口（完成确认）", {"ZHISHI_EVENTS": "1"}),
+    ("evtip", None, "日历日期悬停气泡（当天事项）", {"ZHISHI_EVENTS": "1"}),
+    ("evwin", None, "记事窗口（列表，深色）", {"ZHISHI_EVENTS": "1", "ZHISHI_THEME": "dark"}),
+    ("evcal", None, "记事窗口（日期日历弹层）", {"ZHISHI_EVENTS": "1"}),
+    ("evcal", None, "记事窗口（日期日历弹层，深色）", {"ZHISHI_EVENTS": "1", "ZHISHI_THEME": "dark"}),
+    ("evtime", None, "记事窗口（时间选择面板）", {"ZHISHI_EVENTS": "1"}),
+    ("evlunar", None, "记事窗口（农历日期下拉）", {"ZHISHI_EVENTS": "1"}),
+    ("evnew", None, "记事窗口（新建表单，深色）", {"ZHISHI_EVENTS": "1", "ZHISHI_THEME": "dark"}),
+    ("evpopup", None, "记事窗口（提醒弹窗，深色）", {"ZHISHI_EVENTS": "1", "ZHISHI_THEME": "dark"}),
 ]
+
+# 记事样例数据（与 HTML 原型 / 插件 notes.json 同结构，围绕 ZHISHI_NOW=2026-12-25）
+EVENTS_SAMPLE = {
+    "v": 1,
+    "chime": {"on": True, "from": 7, "to": 23, "minute": 0, "sound": "chime"},
+    "defaultTime": "09:00",
+    "events": [
+        {"id": "e1", "type": "todo", "title": "交房租", "cal": "solar", "date": "2026-12-25", "time": "09:00", "remind": "both", "repeat": {"kind": "monthly", "day": 25}, "note": "每月自动转给房东", "done": {}},
+        {"id": "e2", "type": "todo", "title": "给绿植浇水", "cal": "solar", "date": "2026-12-23", "time": "", "remind": "popup", "repeat": {"kind": "everyN", "n": 2}, "note": ""},
+        {"id": "e3", "type": "remind", "title": "项目周会", "cal": "solar", "date": "2026-12-21", "time": "14:30", "remind": "both", "repeat": {"kind": "weekly", "weekdays": [1]}, "note": ""},
+        {"id": "e4", "type": "todo", "title": "提交报销单", "cal": "solar", "date": "2026-12-23", "time": "", "remind": "popup", "repeat": {"kind": "none"}, "note": ""},
+        {"id": "e5", "type": "todo", "title": "寄快递", "cal": "solar", "date": "2026-12-25", "time": "", "remind": "none", "repeat": {"kind": "none"}, "note": "", "done": {"2026-12-25": 1766620000000}},
+        {"id": "e6", "type": "anniv", "title": "结婚纪念日", "cal": "solar", "date": "2020-12-30", "time": "", "remind": "none", "repeat": {"kind": "yearly"}, "note": ""},
+        {"id": "e7", "type": "anniv", "title": "奶奶生日", "cal": "lunar", "date": "2027-01-09", "lm": 12, "ld": 2, "time": "", "remind": "none", "repeat": {"kind": "yearly"}, "note": "提前订蛋糕"},
+        {"id": "e8", "type": "memo", "title": "书单", "cal": "solar", "date": "2026-12-25", "time": "", "remind": "none", "repeat": {"kind": "none"}, "note": "《置身事内》"},
+    ],
+}
 
 
 def bmp_size(path: Path) -> tuple[int, int]:
@@ -73,6 +118,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="zhishi-smoke-") as tmp:
         tmp_dir = Path(tmp)
         data_dir = tmp_dir / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "notes.json").write_text(json.dumps(EVENTS_SAMPLE, ensure_ascii=False), encoding="utf-8")
+        events_dll = ROOT / "zhishi-events" / "target" / "release" / "zhishi_events.dll"
         failures = []
         for i, (state, upd, desc, extra) in enumerate(CASES):
             out = tmp_dir / f"{i:02d}_{state}_{upd or 'default'}.bmp"
@@ -85,6 +133,7 @@ def main() -> None:
                     "ZHISHI_STATE": state,
                     "ZHISHI_CAPTURE": str(out),
                     "ZHISHI_NO_UPDATE": "1",
+                    "ZHISHI_EVENTS_DLL": str(events_dll),
                 }
             )
             if upd:

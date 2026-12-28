@@ -1,7 +1,7 @@
 //! 设置覆盖层：常规设置（布局 / 天气位置 / 外观 / 开机自启）与关于页。
 //! 固定头部之下为可滚动内容区；左右布局（横版）下保持横向宽度、常规与关于均分两列展示。
 
-use windows_canvas::{DrawingSession, Matrix3x2, Rect, Vector2};
+use windows_canvas::{ColorF, DrawingSession, Matrix3x2, Rect, Vector2};
 
 use crate::gfx::{fw, Painter, Ts, W_BOLD, W_NORMAL, W_SEMI};
 use crate::icons;
@@ -14,6 +14,7 @@ use crate::update::UpdateUi;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StTab {
     General,
+    Features,
     About,
 }
 
@@ -31,6 +32,14 @@ pub struct SgItem {
     pub lon: f64,
 }
 
+/// 功能页里点击展开的选择弹层类型。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StPickKind {
+    StartHour,
+    EndHour,
+    DefaultTime,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub tab: StTab,
@@ -45,6 +54,20 @@ pub struct Settings {
     pub chips: Vec<&'static str>,
     /// 开机自动启动
     pub auto_start: bool,
+    /// 记事插件是否启用（设置→功能 开关显示）
+    pub ev_on: bool,
+    /// 记事插件状态说明（已加载 · 约 N KB / 未加载 · 0 占用）
+    pub ev_mem: String,
+    /// 插件内记事条数
+    pub ev_count: usize,
+    /// 报时与提醒配置（宿主独立保存）
+    pub chime: crate::evui::ChimeCfg,
+    /// 全天事项默认提醒时刻
+    pub default_time: String,
+    /// 功能页选择弹层（时段 / 全天提醒时刻）
+    pub pick: Option<StPickKind>,
+    /// 待删除的自定义音频路径（非空 = 显示二次确认弹层）
+    pub confirm_del: Option<String>,
     /// 内容区滚动偏移（像素）
     pub scroll: f32,
 }
@@ -63,6 +86,13 @@ impl Settings {
             focus: false,
             chips: QUICK_CITIES.to_vec(),
             auto_start: true,
+            ev_on: false,
+            ev_mem: "未加载 · 0 占用".into(),
+            ev_count: 0,
+            chime: crate::evui::ChimeCfg::default(),
+            default_time: "09:00".into(),
+            pick: None,
+            confirm_del: None,
             scroll: 0.0,
         }
     }
@@ -183,6 +213,7 @@ pub fn panel_height(p: &Painter, st: &Settings, ui: &Ui) -> f32 {
     };
     let content_h = match st.tab {
         StTab::General => general_content_h(p, st, ui, col_w),
+        StTab::Features => features_content_h(st, col_w),
         StTab::About => about_content_h(ui),
     };
     let h = HDR_H + content_h + PAD_BOTTOM;
@@ -256,6 +287,7 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
     let view_h = (ph - HDR_H).max(1.0);
     let content_h = match st.tab {
         StTab::General => general_content_h(p, st, ui, col_w),
+        StTab::Features => features_content_h(st, col_w),
         StTab::About => about_content_h(ui),
     };
     let max_scroll = (content_h + PAD_BOTTOM - view_h).max(0.0);
@@ -307,6 +339,9 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
                     with_col(s, &tf0, ui, col1_x, y0, || draw_about_right(p, s, ui, col_w, 207.5, 422.0));
                 }
             }
+            StTab::Features => {
+                with_col(s, &tf0, ui, col1_x, y0, || draw_features(p, s, st, ui, col_w));
+            }
         }
     });
 
@@ -322,8 +357,18 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
         p.fill_rrect(s, tx, ty, 4.0, thumb_h, 2.0, pal().line(0.22));
     }
 
-    // 固定头部：返回 + 标题 + 标签页（后登记命中区，优先于滚动内容）
+    // 固定头部：标题 + 关闭按钮 + 标签页（后登记命中区，优先于滚动内容）
     draw_header(p, s, st, ui);
+
+    // 功能页选择弹层 / 删除确认（最顶层，盖住头部也可点击遮罩关闭）
+    if st.tab == StTab::Features {
+        if let Some(kind) = st.pick {
+            draw_feature_pick(p, s, st, ui, kind);
+        }
+        if st.confirm_del.is_some() {
+            draw_del_confirm(p, s, st, ui);
+        }
+    }
 }
 
 /// 在平移后的列坐标中绘制（内容坐标 → 屏幕），命中区同步偏移。
@@ -336,19 +381,23 @@ fn with_col(s: &DrawingSession, tf: &Matrix3x2, ui: &Ui, x: f32, y0: f32, f: imp
 }
 
 fn draw_header(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
-    // 顶栏：返回 + 标题
-    ui.add_hot(Hot::StBack, 12.0, 12.0, 28.0, 28.0);
-    let bh = ui.ham(Hot::StBack);
-    if bh > 0.001 {
-        p.fill_rrect(s, 12.0, 12.0, 28.0, 28.0, 8.0, mix(black(0.0), pal().hover(0.06), bh));
-    }
-    p.icon(s, &icons::CHEV_LEFT, 18.0, 18.0, 16.0, mix(pal().text2, pal().text, bh));
+    // 顶栏：标题靠左 + 关闭按钮靠右（Windows 常规窗口操作）
     let t_h2 = Ts::new(16.0, fw(650), 0.0).ls(0.2);
-    p.text(s, 44.0, 16.65, "设置", &t_h2, pal().text);
+    let hth = p.text_height(&t_h2);
+    p.text(s, 16.0, 12.0 + (28.0 - hth) / 2.0, "设置", &t_h2, pal().text);
+
+    let pw = ui.panel_w();
+    let (bx, by, bs) = (pw - 40.0, 12.0, 28.0);
+    ui.add_hot(Hot::StClose, bx, by, bs, bs);
+    let bh = ui.ham(Hot::StClose);
+    if bh > 0.001 {
+        p.fill_rrect(s, bx, by, bs, bs, 8.0, mix(black(0.0), pal().hover(0.06), bh));
+    }
+    p.icon(s, &icons::CLOSE, bx + 6.0, by + 6.0, 16.0, mix(pal().text2, pal().text, bh));
 
     // 标签页
     let t_tab = Ts::new(12.5, W_SEMI, 0.0);
-    let tabs = [("常规设置", StTab::General), ("关于", StTab::About)];
+    let tabs = [("常规设置", StTab::General), ("功能", StTab::Features), ("关于", StTab::About)];
     let mut tx = 16.0f32;
     for (label, tab) in tabs {
         let tw = p.text_width(&t_tab, label);
@@ -702,6 +751,645 @@ fn draw_seg(
         let col = if active { WHITE } else { mix(pal().text2, pal().text, hv) };
         p.text(s, x + (seg_w - tw) / 2.0, sy + (seg_h - th) / 2.0, label, &ts, col);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 功能页：记事插件开关 + 整点报时 / 默认提醒时刻
+// ---------------------------------------------------------------------------
+
+const PLUGIN_CARD_Y: f32 = 38.0;
+const PLUGIN_CARD_H: f32 = 104.0;
+const DEF_CARD_H: f32 = 54.0;
+/// 插件说明文字起始 y / 数据目录按钮高度与下方间距
+const FE_NOTE_Y: f32 = PLUGIN_CARD_Y + PLUGIN_CARD_H + 10.0;
+const FE_BTN_H: f32 = 28.0;
+const FE_BTN_GAP: f32 = 12.0;
+/// 音色 chip 高度 / 间距 / 自定义音频右侧删除 X 预留宽度
+const SOUND_CHIP_H: f32 = 28.0;
+const SOUND_CHIP_GAP: f32 = 6.0;
+const SOUND_X_W: f32 = 20.0;
+
+/// 功能页的说明文案（含当前数据目录路径，外部工具可读写的 config.json / notes.json）。
+fn fe_note(st: &Settings) -> String {
+    let dir = crate::store::dir().display().to_string();
+    if st.ev_on {
+        format!(
+            "日历格子右上角数字为当天未完成事项数。数据目录：{dir}（notes.json 记事、config.json 设置），可手动或用 AI 工具修改，保存后自动生效。"
+        )
+    } else {
+        format!(
+            "启用后日历格子右上角显示当天未完成事项数；关闭即卸载 DLL、不占内存。数据目录：{dir}（可手动或用 AI 工具修改）。"
+        )
+    }
+}
+
+/// 说明文案的估算高度（与 `p.text_wrap` 的 16px 行距一致，估算偏保守不会重叠）。
+fn fe_note_h(st: &Settings, col_w: f32) -> f32 {
+    est_wrap_lines(&fe_note(st), col_w) as f32 * 16.0
+}
+
+fn fe_btn_y(st: &Settings, col_w: f32) -> f32 {
+    FE_NOTE_Y + fe_note_h(st, col_w) + 2.0
+}
+
+fn fe_next_y(st: &Settings, col_w: f32) -> f32 {
+    fe_btn_y(st, col_w) + FE_BTN_H + FE_BTN_GAP
+}
+
+fn def_card_y(st: &Settings, col_w: f32) -> f32 {
+    fe_next_y(st, col_w)
+}
+
+fn chime_label_y(st: &Settings, col_w: f32) -> f32 {
+    if st.ev_on {
+        fe_next_y(st, col_w) + DEF_CARD_H + 18.0
+    } else {
+        fe_next_y(st, col_w)
+    }
+}
+
+fn chime_card_y(st: &Settings, col_w: f32) -> f32 {
+    chime_label_y(st, col_w) + 22.0
+}
+
+/// 自定义音频的显示名：只保留歌曲 / 文件名（去掉目录与扩展名）。
+pub fn audio_stem(path: &str) -> String {
+    crate::evui::audio_stem(path)
+}
+
+/// 12px 字号下的文本宽度估算（绘制与高度计算共用，保证换行一致）。
+fn est_text_w(text: &str) -> f32 {
+    text.chars().map(|c| if c.is_ascii() { 6.2 } else { 12.0 }).sum()
+}
+
+/// 按字符宽度估算折行后的行数（用于给说明文字下方的卡片定位，估算偏保守）。
+fn est_wrap_lines(text: &str, max_w: f32) -> usize {
+    let mut lines = 0usize;
+    for para in text.split('\n') {
+        lines += 1;
+        let mut x = 0.0f32;
+        for c in para.chars() {
+            let w = if c.is_ascii() { 6.2 } else { 12.0 };
+            if x > 0.0 && x + w > max_w {
+                lines += 1;
+                x = 0.0;
+            }
+            x += w;
+        }
+    }
+    lines.max(1)
+}
+
+/// 自定义音频 chip 宽度（不超过整行可用宽度）。
+fn custom_chip_w(name: &str, avail: f32) -> f32 {
+    (est_text_w(name) + 8.0 + SOUND_X_W).min(avail.max(64.0))
+}
+
+/// 音色区自定义音频行的可用宽度（左侧标签列 52，右侧留 14）。
+fn sound_chip_avail(col_w: f32) -> f32 {
+    (col_w - 52.0 - 14.0).max(64.0)
+}
+
+/// 音色区里自定义音频占用的行数（0 = 没有自定义音频）。
+fn custom_sound_rows(st: &Settings, col_w: f32) -> usize {
+    let avail = sound_chip_avail(col_w);
+    let mut rows = 0usize;
+    let mut x = 0.0f32;
+    for f in &st.chime.files {
+        let w = custom_chip_w(&audio_stem(f), avail);
+        if x > 0.0 && x + w > avail + 0.01 {
+            rows += 1;
+            x = 0.0;
+        }
+        x += w + SOUND_CHIP_GAP;
+    }
+    if x > 0.0 {
+        rows += 1;
+    }
+    rows
+}
+
+/// 音色区总高度（内置三音色一行 + 自定义音频若干行）。
+fn sounds_area_h(st: &Settings, col_w: f32) -> f32 {
+    SOUND_CHIP_H + custom_sound_rows(st, col_w) as f32 * (SOUND_CHIP_H + SOUND_CHIP_GAP)
+}
+
+/// 「报时与提醒」卡片高度（随自定义音频数量动态变化）。
+fn chime_card_h(st: &Settings, col_w: f32) -> f32 {
+    // 标题区 50 + 时段 30 + 间距 10 + 音色区 + 间距 10 + 自定义选择行 28 + 底部 12
+    140.0 + sounds_area_h(st, col_w)
+}
+
+fn features_content_h(st: &Settings, col_w: f32) -> f32 {
+    chime_card_y(st, col_w) + chime_card_h(st, col_w) + 18.0
+}
+
+fn fe_switch(p: &Painter, s: &DrawingSession, ui: &Ui, x: f32, y: f32, on: bool, hot: Hot) {
+    let (sw_w, sw_h) = (40.0f32, 22.0f32);
+    ui.add_hot(hot, x - 8.0, y - 6.0, sw_w + 16.0, sw_h + 12.0);
+    p.fill_rrect(s, x, y, sw_w, sw_h, 11.0, if on { pal().accent } else { pal().toggle_off });
+    let kx = if on { x + sw_w - 11.0 } else { x + 11.0 };
+    p.fill_ellipse(s, kx, y + sw_h / 2.0, 8.0, 8.0, WHITE);
+}
+
+/// 下拉按钮（外观类似 select）：显示当前值 + 右侧下拉箭头。
+fn draw_drop_btn(
+    p: &Painter,
+    s: &DrawingSession,
+    ui: &Ui,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    text: &str,
+    hot: Hot,
+) {
+    ui.add_hot(hot, x, y, w, h);
+    let hv = ui.ham(hot);
+    p.fill_rrect(s, x, y, w, h, 8.0, mix(pal().chip_soft, pal().chip_soft_hover, hv));
+    p.inset_border(s, x, y, w, h, 8.0, pal().line(0.10), 1.0);
+    let ts = Ts::new(12.0, W_SEMI, 0.0).tab();
+    let th = p.text_height(&ts);
+    let tw = p.text_width(&ts, text);
+    let tx = x + ((w - 18.0) - tw) / 2.0 + 2.0;
+    p.text(s, tx, y + (h - th) / 2.0, text, &ts, pal().text);
+    p.icon(s, &icons::CHEV_DOWN, x + w - 19.0, y + (h - 12.0) / 2.0, 12.0, pal().text3);
+}
+
+/// 胶囊按钮（功能页「打开数据目录 / AI 技能说明」），返回按钮宽度。
+fn draw_pill_btn(
+    p: &Painter,
+    s: &DrawingSession,
+    ui: &Ui,
+    x: f32,
+    y: f32,
+    h: f32,
+    label: &str,
+    hot: Hot,
+) -> f32 {
+    let ts = Ts::new(11.5, W_SEMI, 0.0);
+    let w = p.text_width(&ts, label) + 24.0;
+    ui.add_hot(hot, x, y, w, h);
+    let hv = ui.ham(hot);
+    let bg = mix(pal().accent_soft, pal().accent, hv);
+    let fg = mix(pal().accent_text, WHITE, hv);
+    p.fill_rrect(s, x, y, w, h, h / 2.0, bg);
+    let th = p.text_height(&ts);
+    p.text(s, x + 12.0, y + (h - th) / 2.0, label, &ts, fg);
+    w
+}
+
+fn draw_features(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32) {
+    let t_label = Ts::new(11.5, W_NORMAL, 0.0).ls(0.4);
+    p.text(s, 0.0, 16.0, "插件", &t_label, pal().text3);
+
+    let (y, h) = (PLUGIN_CARD_Y, PLUGIN_CARD_H);
+    p.fill_rrect(s, 0.0, y, col_w, h, 10.0, pal().surface);
+    p.inset_border(s, 0.0, y, col_w, h, 10.0, pal().line(0.06), 1.0);
+
+    // 标题 + 状态胶囊
+    let t_title = Ts::new(13.0, W_SEMI, 0.0);
+    let tw = p.text(s, 14.0, y + 12.0, "记事", &t_title, pal().text);
+    let t_pill = Ts::new(10.0, W_SEMI, 0.0);
+    let label = if st.ev_on { "已启用" } else { "未启用" };
+    let pw_ = p.text_width(&t_pill, label) + 12.0;
+    let px = 14.0 + tw + 8.0;
+    let ph = 17.0;
+    let py = y + 13.0;
+    p.fill_rrect(s, px, py, pw_, ph, 8.5, if st.ev_on { pal().accent_soft } else { pal().chip_soft });
+    p.text(
+        s,
+        px + 6.0,
+        py + (ph - p.text_height(&t_pill)) / 2.0,
+        label,
+        &t_pill,
+        if st.ev_on { pal().accent_text } else { pal().text3 },
+    );
+
+    // 开关
+    let sw_w = 40.0f32;
+    let sx = col_w - 14.0 - sw_w;
+    let sy = y + 10.0;
+    fe_switch(p, s, ui, sx, sy, st.ev_on, Hot::StEvSw);
+    let on = st.ev_on;
+
+    // 描述
+    let t_desc = Ts::new(11.5, W_NORMAL, 16.1);
+    p.text_wrap(
+        s,
+        14.0,
+        y + 40.0,
+        col_w - 28.0,
+        "待办、提醒、纪念日、备忘，支持农历与周期重复；按需加载，关闭即卸载、不占内存。",
+        &t_desc,
+        pal().text3,
+        16.1,
+    );
+
+    // 运行状态行
+    let dot = if on { pal().accent } else { pal().text3 };
+    p.fill_ellipse(s, 18.0, y + 85.0, 3.2, 3.2, dot);
+    let t_stat = Ts::new(11.5, W_NORMAL, 0.0);
+    let status = if on {
+        format!("{} · {} 条记事", st.ev_mem, st.ev_count)
+    } else {
+        "未加载 · 0 占用".to_string()
+    };
+    p.text(s, 27.0, y + 78.0, &status, &t_stat, pal().text2);
+
+    // 说明（含当前数据目录路径）+ 打开数据目录 / 技能说明按钮
+    let t_note = Ts::new(11.0, W_NORMAL, 16.0);
+    let note = fe_note(st);
+    p.text_wrap(s, 0.0, FE_NOTE_Y, col_w, &note, &t_note, pal().text3, 16.0);
+    let btn_y = fe_btn_y(st, col_w);
+    let w1 = draw_pill_btn(p, s, ui, 0.0, btn_y, FE_BTN_H, "打开数据目录", Hot::StDataDir);
+    draw_pill_btn(p, s, ui, w1 + 8.0, btn_y, FE_BTN_H, "AI 技能说明", Hot::StSkills);
+
+    // 全天提醒时刻（仅记事插件启用时显示；是新建事项的默认提醒时间）
+    if on {
+        let dy = def_card_y(st, col_w);
+        p.fill_rrect(s, 0.0, dy, col_w, DEF_CARD_H, 10.0, pal().surface);
+        p.inset_border(s, 0.0, dy, col_w, DEF_CARD_H, 10.0, pal().line(0.06), 1.0);
+        p.text(s, 14.0, dy + 10.0, "全天提醒时刻", &t_title, pal().text);
+        let t_sub = Ts::new(11.0, W_NORMAL, 0.0);
+        p.text(s, 14.0, dy + 30.0, "未填具体时间的全天事项在此刻提醒", &t_sub, pal().text3);
+        let bw = 88.0;
+        let bh = 30.0;
+        let bx = col_w - 14.0 - bw;
+        let by = dy + (DEF_CARD_H - bh) / 2.0;
+        draw_drop_btn(p, s, ui, bx, by, bw, bh, &st.default_time, Hot::StDefTime);
+    }
+
+    // ---- 报时与提醒（独立功能，不依赖记事插件） ----
+    let label2_y = chime_label_y(st, col_w);
+    p.text(s, 0.0, label2_y, "报时与提醒", &t_label, pal().text3);
+    let cy = chime_card_y(st, col_w);
+    let ch = chime_card_h(st, col_w);
+    p.fill_rrect(s, 0.0, cy, col_w, ch, 10.0, pal().surface);
+    p.inset_border(s, 0.0, cy, col_w, ch, 10.0, pal().line(0.06), 1.0);
+
+    let t_cn = Ts::new(13.0, W_SEMI, 0.0);
+    p.text(s, 14.0, cy + 12.0, "报时与提醒", &t_cn, pal().text);
+    fe_switch(p, s, ui, col_w - 14.0 - sw_w, cy + 10.0, st.chime.on, Hot::StChimeSw);
+
+    let t_row = Ts::new(12.0, W_NORMAL, 0.0);
+    let dim = ColorF::new(pal().text2.r, pal().text2.g, pal().text2.b, if st.chime.on { 1.0 } else { 0.45 });
+
+    // 时段（下拉选择，非加减号）
+    let r1 = cy + 50.0;
+    p.text(s, 14.0, r1 + 8.0, "时段", &t_row, pal().text3);
+    let fw = 84.0f32;
+    draw_drop_btn(p, s, ui, 52.0, r1, fw, 30.0, &format!("{:02} 时", st.chime.from), Hot::StChimeFrom);
+    p.text(s, 52.0 + fw + 10.0, r1 + 8.0, "至", &t_row, pal().text3);
+    draw_drop_btn(
+        p,
+        s,
+        ui,
+        52.0 + fw + 30.0,
+        r1,
+        fw,
+        30.0,
+        &format!("{:02} 时", st.chime.to),
+        Hot::StChimeTo,
+    );
+
+    // 音色：内置三音色 + 已添加的自定义音频 chips（只显示歌曲名，右上角 X 删除）+ 试听
+    let r2 = cy + 90.0;
+    p.text(s, 14.0, r2 + 8.0, "音色", &t_row, dim);
+    let mut x = 52.0f32;
+    for (i, (key, lab)) in [("chime", "清脆钟声"), ("bell", "叮咚"), ("wood", "木质轻敲")].iter().enumerate() {
+        let cw = p.text_width(&t_row, lab) + 16.0;
+        let active = st.chime.sound == *key;
+        let hot = Hot::StChimeSound(i as u8);
+        ui.add_hot(hot, x, r2, cw, SOUND_CHIP_H);
+        let hov = ui.ham(hot);
+        let bg = if active {
+            pal().accent_soft
+        } else if hov > 0.001 {
+            pal().chip_soft_hover
+        } else {
+            pal().chip_soft
+        };
+        p.fill_rrect(s, x, r2, cw, SOUND_CHIP_H, 8.0, bg);
+        if active {
+            p.inset_border(s, x, r2, cw, SOUND_CHIP_H, 8.0, pal().accent_border, 1.0);
+        }
+        let th = p.text_height(&t_row);
+        p.text_center(
+            s,
+            x + cw / 2.0,
+            r2 + (SOUND_CHIP_H - th) / 2.0,
+            lab,
+            &t_row,
+            if active { pal().accent_text } else { pal().text2 },
+        );
+        x += cw + 6.0;
+    }
+    // 试听 / 停止：实心主色按钮（带铃铛/停止图标），播放中切换为「停止」
+    let playing = ui.sound_playing;
+    let test_label = if playing { "停止" } else { "试听" };
+    let t_test = Ts::new(12.0, W_SEMI, 0.0);
+    let tw2 = 27.0 + p.text_width(&t_test, test_label) + 11.0;
+    let tx = (x + 1.0).min(col_w - 14.0 - tw2);
+    ui.add_hot(Hot::StChimeTest, tx, r2, tw2, SOUND_CHIP_H);
+    let thv = ui.ham(Hot::StChimeTest);
+    p.fill_rrect(
+        s,
+        tx,
+        r2,
+        tw2,
+        SOUND_CHIP_H,
+        8.0,
+        if thv > 0.001 { pal().accent_hover } else { pal().accent },
+    );
+    let th = p.text_height(&t_test);
+    if playing {
+        p.fill_rrect(s, tx + 10.5, r2 + (SOUND_CHIP_H - 9.0) / 2.0, 9.0, 9.0, 2.0, WHITE);
+    } else {
+        p.icon(s, &icons::BELL, tx + 10.0, r2 + (SOUND_CHIP_H - 12.0) / 2.0, 12.0, WHITE);
+    }
+    p.text(s, tx + 27.0, r2 + (SOUND_CHIP_H - th) / 2.0, test_label, &t_test, WHITE);
+
+    // 自定义音频：作为音色选项排在下一行，放不下自动换行
+    let avail = sound_chip_avail(col_w);
+    let t_chip = Ts::new(12.0, W_SEMI, 0.0);
+    let tch = p.text_height(&t_chip);
+    let mut cx = 52.0f32;
+    let mut ry = r2 + SOUND_CHIP_H + SOUND_CHIP_GAP;
+    for (i, f) in st.chime.files.iter().enumerate() {
+        let name = audio_stem(f);
+        let w = custom_chip_w(&name, avail);
+        if cx > 52.0 && cx + w > 52.0 + avail + 0.01 {
+            cx = 52.0;
+            ry += SOUND_CHIP_H + SOUND_CHIP_GAP;
+        }
+        let active = st.chime.sound == "custom" && st.chime.file.as_str() == f.as_str();
+        let hot = Hot::StChimeCustom(i);
+        ui.add_hot(hot, cx, ry, w, SOUND_CHIP_H);
+        let hov = ui.ham(hot);
+        let bg = if active {
+            pal().accent_soft
+        } else if hov > 0.001 {
+            pal().chip_soft_hover
+        } else {
+            pal().chip_soft
+        };
+        p.fill_rrect(s, cx, ry, w, SOUND_CHIP_H, 8.0, bg);
+        if active {
+            p.inset_border(s, cx, ry, w, SOUND_CHIP_H, 8.0, pal().accent_border, 1.0);
+        }
+        p.text_trim(
+            s,
+            cx + 8.0,
+            ry + (SOUND_CHIP_H - tch) / 2.0,
+            (w - 8.0 - SOUND_X_W).max(8.0),
+            &name,
+            &t_chip,
+            if active { pal().accent_text } else { pal().text2 },
+        );
+        // 右上角 X：点击后弹出二次确认
+        let dhot = Hot::StChimeCustomDel(i);
+        let dx = cx + w - 18.0;
+        let dy = ry + 1.0;
+        ui.add_hot(dhot, dx - 2.0, dy - 1.0, 20.0, 20.0);
+        let dhv = ui.ham(dhot);
+        if dhv > 0.001 {
+            p.fill_ellipse(s, dx + 8.0, dy + 8.0, 8.0, 8.0, rgba(214, 60, 54, 0.16 * dhv));
+        }
+        p.icon(s, &icons::CLOSE, dx + 3.0, dy + 3.0, 10.0, if active { pal().accent_text } else { pal().text3 });
+        cx += w + SOUND_CHIP_GAP;
+    }
+
+    // 自定义本地音频：选择文件加入音色列表
+    let r3 = r2 + sounds_area_h(st, col_w) + 10.0;
+    p.text(s, 14.0, r3 + 8.0, "自定义", &t_row, dim);
+    let cw2 = 90.0f32;
+    ui.add_hot(Hot::StChimeFile, 52.0, r3, cw2, 28.0);
+    let fhv = ui.ham(Hot::StChimeFile);
+    p.fill_rrect(
+        s,
+        52.0,
+        r3,
+        cw2,
+        28.0,
+        8.0,
+        if fhv > 0.001 { pal().chip_soft_hover } else { pal().chip_soft },
+    );
+    let t_file = Ts::new(11.5, W_SEMI, 0.0);
+    let thf = p.text_height(&t_file);
+    p.text_center(s, 52.0 + cw2 / 2.0, r3 + (28.0 - thf) / 2.0, "选择音频…", &t_file, pal().text2);
+    let t_hint = Ts::new(11.0, W_NORMAL, 0.0);
+    let hx = 52.0 + cw2 + 8.0;
+    let hw = (col_w - 14.0) - hx;
+    p.text_trim(s, hx, r3 + 8.0, hw, "支持 mp3 / wav 等常见格式", &t_hint, pal().text3);
+}
+
+fn draw_pick_cell(
+    p: &Painter,
+    s: &DrawingSession,
+    ui: &Ui,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    active: bool,
+    hot: Hot,
+) {
+    ui.add_hot(hot, x, y, w, h);
+    let hv = if active { 0.0 } else { ui.ham(hot) };
+    let bg = if active {
+        pal().accent
+    } else if hv > 0.001 {
+        pal().chip_soft_hover
+    } else {
+        pal().chip_soft
+    };
+    p.fill_rrect(s, x, y, w, h, 8.0, bg);
+    let ts = Ts::new(12.0, W_SEMI, 0.0).tab();
+    let th = p.text_height(&ts);
+    p.text_center(
+        s,
+        x + w / 2.0,
+        y + (h - th) / 2.0,
+        label,
+        &ts,
+        if active { WHITE } else { pal().text2 },
+    );
+}
+
+/// 功能页选择弹层：整点时段（小时网格）与全天提醒时刻（小时 + 5 分钟步进分钟）。
+fn draw_feature_pick(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, kind: StPickKind) {
+    let pw = ui.panel_w();
+    let ph = crate::ui::panel_height(p, ui);
+    ui.add_hot(Hot::StPickMask, 0.0, 0.0, pw, ph);
+    p.fill_rect(s, 0.0, 0.0, pw, ph, rgba(10, 18, 30, 0.36));
+
+    let (w, h) = match kind {
+        StPickKind::DefaultTime => (320.0, 288.0),
+        _ => (304.0, 226.0),
+    };
+    let x = ((pw - w) / 2.0).max(8.0);
+    let y = ((ph - h) / 2.0).max(88.0);
+    p.shadow_rrect(s, x, y, w, h, 12.0, 16.0, 8.0, rgba(0, 0, 0, 0.30));
+    p.fill_rrect(s, x, y, w, h, 12.0, pal().surface);
+    p.inset_border(s, x, y, w, h, 12.0, pal().line(0.10), 1.0);
+
+    let t_title = Ts::new(13.0, W_SEMI, 0.0);
+    let t_hint = Ts::new(11.0, W_NORMAL, 0.0);
+    let (title, sub) = match kind {
+        StPickKind::StartHour => ("开始时段", format!("{:02} 时", st.chime.from)),
+        StPickKind::EndHour => ("结束时段", format!("{:02} 时", st.chime.to)),
+        StPickKind::DefaultTime => ("全天提醒时刻", st.default_time.clone()),
+    };
+    p.text(s, x + 16.0, y + 14.0, title, &t_title, pal().text);
+    let tw = p.text_width(&t_title, title);
+    p.text(s, x + 16.0 + tw + 8.0, y + 16.0, &sub, &t_hint, pal().text3);
+
+    // 右上角关闭
+    let cb = 24.0;
+    let cx = x + w - 12.0 - cb;
+    let cy = y + 10.0;
+    ui.add_hot(Hot::StPickMask, cx, cy, cb, cb);
+    let hv = ui.ham(Hot::StPickMask);
+    if hv > 0.001 {
+        p.fill_rrect(s, cx, cy, cb, cb, 6.0, pal().hover(0.06));
+    }
+    p.icon(s, &icons::CLOSE, cx + 5.0, cy + 5.0, 14.0, mix(pal().text2, pal().text, hv));
+
+    let grid_top = y + 46.0;
+    let cols = 6usize;
+    let gap = 6.0f32;
+    let cell_h = 30.0f32;
+    let gx = x + 16.0;
+    let gw = w - 32.0;
+    let cw = (gw - gap * (cols as f32 - 1.0)) / cols as f32;
+
+    match kind {
+        StPickKind::StartHour | StPickKind::EndHour => {
+            let (start, cur) = if kind == StPickKind::StartHour {
+                (0u32, st.chime.from)
+            } else {
+                (1u32, st.chime.to)
+            };
+            for i in 0..24usize {
+                let val = start + i as u32;
+                let r = i / cols;
+                let c = i % cols;
+                let bx = gx + c as f32 * (cw + gap);
+                let by = grid_top + r as f32 * (cell_h + gap);
+                draw_pick_cell(
+                    p,
+                    s,
+                    ui,
+                    bx,
+                    by,
+                    cw,
+                    cell_h,
+                    &format!("{val:02}"),
+                    val == cur,
+                    Hot::StPickVal(val as u16),
+                );
+            }
+            p.text(s, x + 16.0, y + h - 24.0, "选择小时，整点触发报时", &t_hint, pal().text3);
+        }
+        StPickKind::DefaultTime => {
+            let (hh, mm) = crate::evui::parse_hhmm(&st.default_time).unwrap_or((9, 0));
+            for i in 0..24usize {
+                let val = i as u32;
+                let r = i / cols;
+                let c = i % cols;
+                let bx = gx + c as f32 * (cw + gap);
+                let by = grid_top + r as f32 * (cell_h + gap);
+                draw_pick_cell(
+                    p,
+                    s,
+                    ui,
+                    bx,
+                    by,
+                    cw,
+                    cell_h,
+                    &format!("{val:02}"),
+                    val == hh,
+                    Hot::StPickVal(val as u16),
+                );
+            }
+            let mins_top = grid_top + 4.0 * (cell_h + gap) + 20.0;
+            p.text(s, gx, mins_top - 16.0, "分钟（选完自动收起）", &t_hint, pal().text3);
+            for i in 0..12usize {
+                let m = (i as u32) * 5;
+                let r = i / 6;
+                let c = i % 6;
+                let bx = gx + c as f32 * (cw + gap);
+                let by = mins_top + r as f32 * (cell_h + gap);
+                draw_pick_cell(
+                    p,
+                    s,
+                    ui,
+                    bx,
+                    by,
+                    cw,
+                    cell_h,
+                    &format!("{m:02}"),
+                    m == mm,
+                    Hot::StPickVal((100 + m) as u16),
+                );
+            }
+        }
+    }
+}
+
+/// 删除自定义音频的二次确认弹层。
+fn draw_del_confirm(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
+    let Some(path) = st.confirm_del.as_ref() else { return };
+    let pw = ui.panel_w();
+    let ph = crate::ui::panel_height(p, ui);
+    ui.add_hot(Hot::StDelMask, 0.0, 0.0, pw, ph);
+    p.fill_rect(s, 0.0, 0.0, pw, ph, rgba(10, 18, 30, 0.36));
+
+    let w = 300.0f32;
+    let h = 158.0f32;
+    let x = ((pw - w) / 2.0).max(8.0);
+    let y = ((ph - h) / 2.0).max(88.0);
+    p.shadow_rrect(s, x, y, w, h, 12.0, 16.0, 8.0, rgba(0, 0, 0, 0.30));
+    p.fill_rrect(s, x, y, w, h, 12.0, pal().surface);
+    p.inset_border(s, x, y, w, h, 12.0, pal().line(0.10), 1.0);
+
+    let t_title = Ts::new(13.0, W_SEMI, 0.0);
+    p.text(s, x + 16.0, y + 14.0, "删除音频", &t_title, pal().text);
+    let name = audio_stem(path);
+    let t_body = Ts::new(12.0, W_NORMAL, 0.0);
+    p.text_trim(
+        s,
+        x + 16.0,
+        y + 46.0,
+        w - 32.0,
+        &format!("从音色列表中移除「{name}」？"),
+        &t_body,
+        pal().text2,
+    );
+    let t_sub = Ts::new(11.0, W_NORMAL, 0.0);
+    p.text(s, x + 16.0, y + 70.0, "删除后该音频不再出现在音色选项中", &t_sub, pal().text3);
+
+    // 按钮：取消 / 删除（红底白字）
+    let bw = (w - 32.0 - 10.0) / 2.0;
+    let bh = 32.0f32;
+    let by = y + h - 16.0 - bh;
+    let t_btn = Ts::new(12.0, W_SEMI, 0.0);
+    let tbh = p.text_height(&t_btn);
+
+    ui.add_hot(Hot::StDelCancel, x + 16.0, by, bw, bh);
+    let chv = ui.ham(Hot::StDelCancel);
+    p.fill_rrect(s, x + 16.0, by, bw, bh, 8.0, mix(pal().chip_soft, pal().chip_soft_hover, chv));
+    p.text_center(s, x + 16.0 + bw / 2.0, by + (bh - tbh) / 2.0, "取消", &t_btn, pal().text2);
+
+    let bx = x + 16.0 + bw + 10.0;
+    ui.add_hot(Hot::StDelOk, bx, by, bw, bh);
+    let dhv = ui.ham(Hot::StDelOk);
+    let danger = if pal().dark { rgba(224, 76, 68, 1.0) } else { rgba(214, 60, 54, 1.0) };
+    let danger_h = if pal().dark { rgba(238, 96, 88, 1.0) } else { rgba(190, 48, 44, 1.0) };
+    p.fill_rrect(s, bx, by, bw, bh, 8.0, if dhv > 0.001 { danger_h } else { danger });
+    p.text_center(s, bx + bw / 2.0, by + (bh - tbh) / 2.0, "删除", &t_btn, WHITE);
 }
 
 // ---------------------------------------------------------------------------

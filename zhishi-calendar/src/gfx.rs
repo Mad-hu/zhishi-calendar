@@ -352,6 +352,34 @@ impl<'a> Painter<'a> {
         self.fonts.measure(ts, text).0
     }
 
+    /// 单行文本每个字符边界的推进宽度（长度 = 字符数 + 1，含末尾空格），
+    /// 用于输入框光标定位、选区高亮与横向滚动。
+    pub fn text_char_xs(&self, ts: &Ts, text: &str) -> Vec<f32> {
+        let mut xs = Vec::with_capacity(text.chars().count() + 1);
+        let mut x = 0.0f32;
+        xs.push(0.0);
+        for ch in text.chars() {
+            x += self.fonts.cached_char(ts, ch).metrics().width_including_trailing_whitespace + ts.ls;
+            xs.push(x);
+        }
+        xs
+    }
+
+    /// 在裁剪矩形内绘制完整单行文本（不截断，可配合水平滚动偏移）。
+    pub fn text_clip(&self, s: &DrawingSession, clip: Rect, x: f32, y: f32, text: &str, ts: &Ts, color: ColorF) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let Ok(b) = s.create_solid_brush(self.col(color)) else {
+            return 0.0;
+        };
+        let l = self.fonts.cached_layout(ts, text);
+        s.with_clip(&clip, || {
+            s.draw_text_layout(Vector2::new(x, y), &l, &b);
+        });
+        l.metrics().width_including_trailing_whitespace
+    }
+
     pub fn text_height(&self, ts: &Ts) -> f32 {
         self.fonts.measure(ts, "").1
     }

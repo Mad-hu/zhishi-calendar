@@ -1,12 +1,21 @@
+[简体中文](README.md) · **English**
+
 # Zhishi Calendar (知时日历)
 
-A lightweight Windows desktop calendar utility: it takes over the taskbar clock — click the clock at the bottom-right corner to open a panel with a monthly calendar, Chinese lunar dates, solar terms, statutory holidays, Chinese almanac (黄历) and live weather.
+A lightweight native Windows desktop calendar one click on the taskbar clock away: **lunar dates & solar terms · statutory holidays · Chinese almanac · live weather · todos & due reminders · hourly chime** — with plain-JSON data your AI tools can read and edit.
 
-**Windows 10 / 11 x64 · Rust · No ads · No account · No telemetry · MIT**
+**Windows 10 / 11 x64 · Rust (a few MB total) · No ads · No account · No telemetry · MIT**
+
+[![Release](https://img.shields.io/github/v/release/Mad-hu/zhishi-calendar?label=release)](https://github.com/Mad-hu/zhishi-calendar/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-blue)](https://github.com/Mad-hu/zhishi-calendar/releases)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 <p align="center">
-  <img src="docs/screenshots/main.png" width="360" alt="Zhishi Calendar main panel">
+  <img src="docs/screenshots/main.png" width="310" alt="Zhishi Calendar light theme">
+  &nbsp;&nbsp;
+  <img src="docs/screenshots/main-dark.png" width="310" alt="Zhishi Calendar dark theme">
 </p>
+<p align="center"><sub>Light and dark themes follow Windows automatically, with portrait and side-by-side layouts</sub></p>
 
 ## Features
 
@@ -16,8 +25,30 @@ A lightweight Windows desktop calendar utility: it takes over the taskbar clock 
 - **Weather**: current conditions plus hourly / 7-day forecast; automatic IP-based location or city search; hover the weather area to expand a detail card. Powered by Open-Meteo with wttr.in as fallback, no API key. The last successful result is cached locally so offline use shows the cached data marked as stale.
 - **Dark mode**: Appearance option 「自动 / 浅色 / 深色」 (Auto / Light / Dark); Auto follows the Windows light/dark setting in real time.
 - **Layout**: choose Auto / Portrait / Landscape in Settings (applied immediately). In Auto mode, a small available screen height (e.g. 1366×768 at 125% scaling) switches to a two-column layout — time & almanac on the left, full calendar on the right. In Landscape mode the Settings page keeps the wide width and lays out its content in two columns; the window height fits its content and remains scrollable when needed.
+- **Notes & reminders plugin (new in 1.1.8, on-demand DLL)**: todos / reminders / anniversaries / memos with lunar dates, six repeat modes (daily, every N days, weekly, monthly, yearly, hourly) and per-occurrence completion. Unfinished-count badges on calendar cells, hover a date for a summary tooltip, double-click a date or click a badge to open the notes window.
+- **Due reminders & hourly chime**: standalone square-cornered reminder popup (snooze 10 min / done / dismiss), sound plus Windows toast notification; hourly chime with hour range, three built-in sounds and custom local audio (mp3/wav/m4a) with preview/stop, plus a default reminder time for all-day items.
+- **Smooth Chinese IME input & multiline editing**: IME composition messages no longer stall on vertical-sync Present (<1ms key response); full space/backspace/Delete, Ctrl+A/C/X/V, selection highlight and mouse drag, plus a taller multiline auto-wrapping note field with Enter for newline and preserved line breaks on paste.
+- **Open data & AI skill (new in 1.1.8)**: `config.json` (settings) and `notes.json` (notes) are plain UTF-8 JSON in `data\` next to the executable (falls back to `%APPDATA%\ZhishiCalendar` when the folder is read-only). External edits are hot-reloaded within ~1s (partial config objects are deep-merged); invalid JSON never crashes the app or wipes data (backed up to `*.external.bak` before overwrite). Bundled `skills/zhishi-calendar/SKILL.md` and `scripts/zhishi_notes.py` let tools like Claude Code / Cursor / WorkBuddy read and edit your notes and settings directly.
 - **Auto update**: checks for a newer release in the background after launch, downloads and verifies it (SHA-256); when ready, **Settings → About → Software Update** shows an "Update now" button that hands over to a small updater helper which replaces files after the app exits and restarts it — never silently replacing the running binary.
 - **Settings & autostart**: start with Windows (on by default, can be disabled); single instance, stays in the tray, starts silently.
+
+## Screenshots
+
+**Notes & reminders (v1.1.8)**
+
+| Notes list: four type icons, inline status tags, centered action button | New note: multiline auto-wrapping notes |
+| :-: | :-: |
+| <img src="docs/screenshots/events-list.png" width="340" alt="Notes list"> | <img src="docs/screenshots/events-edit.png" width="340" alt="New note editor"> |
+
+**Calendar integration · reminder popup · layout**
+
+| Hover a date to preview today's items | Square-cornered reminder popup | Side-by-side landscape layout |
+| :-: | :-: | :-: |
+| <img src="docs/screenshots/evtip.png" width="230" alt="Date hover summary"> | <img src="docs/screenshots/reminder-popup.png" width="270" alt="Reminder popup"> | <img src="docs/screenshots/landscape.png" width="300" alt="Landscape layout"> |
+
+**Settings · Features (plugin switch, hourly chime & one-click data / AI skill folders)**
+
+<p align="center"><img src="docs/screenshots/settings-features.png" width="340" alt="Features settings"></p>
 
 ## Download & Install
 
@@ -33,7 +64,7 @@ Get the latest version from [Releases](https://github.com/Mad-hu/zhishi-calendar
 **Option 2 — Portable zip**
 
 1. Download and extract `ZhishiCalendar-<version>-windows-x64.zip`;
-2. Keep `zhishi-calendar.exe` and `zhishi_clock.dll` in the same folder and run the exe;
+2. Keep the extracted folder structure intact (`zhishi-calendar.exe`, `zhishi_clock.dll`, `plugins\` notes plugin, `skills\` AI docs) and run the exe;
 3. The portable build also supports auto update (it replaces files in its own folder, so the folder must be writable).
 
 Notes:
@@ -72,7 +103,8 @@ Notes:
 | Statutory holidays | General Office of the State Council notices (2026 / 2027) | Built-in fallback; fetched once from `data/holidays.json` in this repo when the local cache is missing or does not cover next year, then stored locally and not re-fetched |
 | Software update | GitHub Releases (`Mad-hu/zhishi-calendar`) | One check after launch; downloaded package is verified with SHA-256 |
 
-- Config lives in `%APPDATA%\ZhishiCalendar\config.json` (weather mode, city, autostart, appearance, layout).
+- Settings and notes live in the local data directory: `data\` next to the executable by default (`%LOCALAPPDATA%\Programs\ZhishiCalendar\data\` for the installer), falling back to `%APPDATA%\ZhishiCalendar\` when that folder is not writable. `config.json` holds settings (weather mode, city, autostart, appearance, layout, chime, plugin switch); `notes.json` holds the notes data.
+- `skills\zhishi-calendar\` next to the executable is an AI skill (`SKILL.md` plus `scripts\zhishi_notes.py`) that other AI tools can use to read and edit the notes and settings.
 - Cache and downloads live in `%LOCALAPPDATA%\ZhishiCalendar\`: `wx\` (weather cache), `holidays.json` (holiday cache), `update\` (update package & helper).
 - No ads, no analytics SDK, no tracking, no account system; no network requests other than weather / city search / holidays / update check.
 - "Start with Windows" uses the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key and can be disabled in Settings.
@@ -86,42 +118,50 @@ Requirements: Rust 1.100+ (MSVC toolchain, edition 2024) and Visual Studio Build
 cd zhishi-clock
 cargo build --release
 
-# 2. Build the main app (produces zhishi-calendar.exe)
+# 2. Build the notes plugin (produces zhishi_events.dll; packaged as plugins/zhishi-events.dll)
+cd ..\zhishi-events
+cargo build --release
+
+# 3. Build the main app (produces zhishi-calendar.exe)
 cd ..\zhishi-calendar
 cargo build --release
 
-# 3. Put both outputs in the same folder and run
+# 4. Run layout: zhishi-calendar.exe + zhishi_clock.dll side by side, plugin at plugins\zhishi-events.dll,
+#    plus skills\ next to the exe (or point ZHISHI_EVENTS_DLL at the plugin DLL)
 ```
-
-Outputs: `zhishi-clock\target\release\zhishi_clock.dll` and `zhishi-calendar\target\release\zhishi-calendar.exe`.
 
 ### Test & Package
 
 ```powershell
-# Unit tests
-cd zhishi-calendar
-cargo test --locked
+# Unit tests (app + notes plugin)
+cd zhishi-calendar; cargo test --locked; cd ..
+cd zhishi-events; cargo test --locked; cd ..
 
-# Off-screen render smoke test (8 UI states, no clock hook, no network)
+# Off-screen render smoke test (51 UI states, no clock hook, no network; build release first)
 python tools\smoke.py
+
+# Regenerate README screenshots (requires pip install pillow)
+python tools\capture_screenshots.py
 
 # Package: zip + SHA256SUMS.txt + update.json + Inno Setup installer
 python tools\package.py
 ```
 
 Artifacts are written to `dist\`: `ZhishiCalendar-<version>-windows-x64.zip`, `ZhishiCalendar-<version>-Setup-x64.exe`, `SHA256SUMS.txt`, `update.json`.
-Set `INNO_SETUP_HOME` or install Inno Setup to `Program Files\Inno Setup 7`; pass `--no-installer` to build only the zip.
+Set `INNO_SETUP_HOME` or install Inno Setup to `Program Files\Inno Setup 7`; pass `--no-installer` to build only the zip. Pushing a `v*` tag runs `release.yml` to test, package and publish the GitHub Release with notes generated by `tools/release_notes.py`.
 
 ### Project Layout
 
 ```
 zhishi-calendar/   Main app: custom-drawn UI (windows-rs), calendar data, weather, updater, tray
 zhishi-clock/      Taskbar clock injection DLL (SetWindowsHookEx + clock window subclassing)
+zhishi-events/     Notes plugin DLL: todos / reminders / anniversaries / memos, repeats and lunar dates
+skills/            AI skill docs and helper script for reading / editing notes.json and config.json
 installer/         Inno Setup script and installer usage notes
 data/              Data served from the repo (holidays.json: statutory holidays)
-tools/             Packaging (package.py), smoke test (smoke.py), icon & sponsor scripts
+tools/             Packaging (package.py), smoke test (smoke.py), release notes & screenshot scripts
 docs/              README screenshots and sponsor QR codes
-.github/workflows/ CI (fmt / clippy / test / smoke) and release workflow
+.github/workflows/ CI (build all 3 crates, unit tests, off-screen smoke) and release workflow
 ```
 
 ### Debug Environment Variables
@@ -130,7 +170,8 @@ docs/              README screenshots and sponsor QR codes
 | --- | --- |
 | `ZHISHI_SHOW=1` | Show the panel right after launch (default: silent) |
 | `ZHISHI_MOCK=1` | Use fixed weather data for offline debugging |
-| `ZHISHI_DATA=<dir>` | Use a custom config / cache directory (skips autostart registry writes) |
+| `ZHISHI_DATA=<dir>` | Use a custom data / cache directory (skips autostart registry writes) |
+| `ZHISHI_OPEN_EVENTS=1` | Open the notes window right after launch |
 | `ZHISHI_NOW="2026-12-25 09:30:00"` | Freeze the current time (for off-screen capture) |
 | `ZHISHI_STATE=ok\|hover\|wxw\|settings\|about\|...` | UI state for `ZHISHI_CAPTURE` |
 | `ZHISHI_THEME=light\|dark` | Theme used for capture |
@@ -141,6 +182,8 @@ docs/              README screenshots and sponsor QR codes
 | `ZHISHI_NO_UPDATE=1` | Skip the update check at launch |
 | `ZHISHI_NO_HOLIDAY=1` | Skip fetching online holiday data at launch |
 | `ZHISHI_CLOCK_DLL=path.dll` | Override the clock DLL path |
+| `ZHISHI_EVENTS=1` | Load the notes plugin and fill badges for off-screen capture |
+| `ZHISHI_EVENTS_DLL=path.dll` | Override the notes plugin DLL path |
 
 ## Custom Development
 
@@ -163,8 +206,7 @@ If you find this useful, you can buy the author a coffee. **Completely voluntary
 - Holiday data follows State Council notices; it is cached / fetched from `data/holidays.json`, and years not covered offline fall back to weekend rules.
 - IP-based location may differ from the actual position; pick a city manually in Settings.
 - Weather comes from third-party free APIs; on network failure the last cached result is shown marked as stale; if nothing was ever fetched, an error with retry is shown.
-- Auto update requires access to GitHub Releases; the updated binary is still unsigned and may trigger SmartScreen.
-- Settings and the weather dialog are portrait pages and may exceed the screen on very short displays with high scaling.
+- On Windows 11 only click handling on the taskbar clock is taken over (appearance unchanged); unsigned builds may still trigger SmartScreen after auto-update.
 
 ## License
 

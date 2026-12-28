@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Instant;
 
@@ -12,13 +12,15 @@ use windows_window::{Window, run_with};
 
 use zhishi_calendar::api;
 use zhishi_calendar::calendar::Date;
+use zhishi_calendar::evui::{self, EvUi};
 use zhishi_calendar::gfx::Painter;
 use zhishi_calendar::holiday::{self, HolidayData};
 use zhishi_calendar::interact::{Act, Hot};
+use zhishi_calendar::plugins;
 use zhishi_calendar::store;
 use zhishi_calendar::theme;
-use zhishi_calendar::ui::{Ui, WxView};
-use zhishi_calendar::ui_settings::{SgItem, WxMode};
+use zhishi_calendar::ui::{EvTip, Ui, WxView};
+use zhishi_calendar::ui_settings::{SgItem, StTab, WxMode};
 use zhishi_calendar::ui_wx::WxTab;
 use zhishi_calendar::update::{self, UpdateEvent, UpdateUi};
 use zhishi_calendar::wx::WxData;
@@ -54,6 +56,11 @@ static LL_RIGHT: AtomicU32 = AtomicU32::new(0);
 static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 /// 右键菜单正打开（TrackPopupMenu 嵌套消息循环期间）：低级鼠标钩子一律放行，避免吞掉菜单内点击
 static MENU_OPEN: AtomicU32 = AtomicU32::new(0);
+/// 日历右键快捷菜单正打开（同上，菜单期间不放行面板失活自动收起）
+static CTX_MENU_OPEN: AtomicU32 = AtomicU32::new(0);
+/// 本帧是否需要重绘。只有会改变自绘内容的窗口消息才置 true；
+/// 输入法组字/TSF 通知等无关消息与线程消息不重绘，避免 Present 等垂直同步把消息循环拖到 60fps。
+static NEED_PAINT: AtomicBool = AtomicBool::new(true);
 
 #[repr(C)]
 struct MsllHookStruct {
@@ -69,6 +76,7 @@ type ClockUninstallFn = unsafe extern "system" fn(isize);
 type ClockDetachFn = unsafe extern "system" fn();
 
 fn wake_ui() {
+    NEED_PAINT.store(true, Ordering::Relaxed);
     let h = APP_HWND.load(Ordering::Relaxed);
     if h != 0 {
         unsafe { PostMessageW(h as *mut c_void, WM_APP_NET, 0, 0) };
@@ -97,6 +105,7 @@ enum NetMsg {
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_TOPMOST: u32 = 0x0000_0008;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_TIMER: u32 = 0x0113;
@@ -107,11 +116,27 @@ const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_KEYUP: u32 = 0x0101;
+const WM_SYSKEYUP: u32 = 0x0105;
+const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
+const WM_IME_COMPOSITION: u32 = 0x010F;
+const WM_IME_SETCONTEXT: u32 = 0x0281;
+const WM_IME_NOTIFY: u32 = 0x0282;
+const WM_IME_CONTROL: u32 = 0x0283;
+const WM_IME_COMPOSITIONFULL: u32 = 0x0284;
+const WM_IME_SELECT: u32 = 0x0285;
+const WM_IME_CHAR: u32 = 0x0286;
+const WM_IME_REQUEST: u32 = 0x0288;
+const GCS_COMPSTR: u32 = 0x0008;
+const GCS_RESULTSTR: u32 = 0x0800;
 
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_SHOWWINDOW: u32 = 0x0040;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -143,6 +168,33 @@ struct WinRect {
 }
 
 #[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: *mut c_void,
+    h_instance: *mut c_void,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: usize,
+    lpfn_hook: usize,
+    lp_template_name: *const u16,
+    pv_reserved: *mut c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[repr(C)]
 struct TrackMouseEventArg {
     cb_size: u32,
     flags: u32,
@@ -151,6 +203,24 @@ struct TrackMouseEventArg {
 }
 
 const TME_LEAVE: u32 = 0x0000_0002;
+
+#[repr(C)]
+struct CompositionForm {
+    dw_style: u32,
+    pt_current_pos: Point,
+    rc_area: WinRect,
+}
+
+#[repr(C)]
+struct CandidateForm {
+    dw_index: u32,
+    dw_style: u32,
+    pt_current_pos: Point,
+    rc_area: WinRect,
+}
+
+const CFS_POINT: u32 = 0x0002;
+const CFS_CANDIDATEPOS: u32 = 0x0040;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -203,6 +273,12 @@ unsafe extern "system" {
     fn SetWindowsHookExW(idhook: i32, proc: usize, hmod: *mut c_void, tid: u32) -> isize;
     fn UnhookWindowsHookEx(hhk: isize) -> i32;
     fn CallNextHookEx(hhk: isize, ncode: i32, wparam: usize, lparam: isize) -> isize;
+    fn OpenClipboard(hwnd: *mut c_void) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn GetClipboardData(format: u32) -> *mut c_void;
+    fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
 }
 
 #[link(name = "shell32")]
@@ -223,6 +299,26 @@ unsafe extern "system" {
     fn DwmSetWindowAttribute(hwnd: *mut c_void, attr: u32, pv: *const c_void, cb: u32) -> i32;
 }
 
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmGetContext(hwnd: *mut c_void) -> *mut c_void;
+    fn ImmReleaseContext(hwnd: *mut c_void, himc: *mut c_void) -> i32;
+    fn ImmSetCompositionWindow(himc: *mut c_void, form: *const CompositionForm) -> i32;
+    fn ImmSetCandidateWindow(himc: *mut c_void, form: *const CandidateForm) -> i32;
+    fn ImmGetCompositionStringW(himc: *mut c_void, index: u32, buf: *mut c_void, len: u32) -> i32;
+}
+
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn PlaySoundW(sound: *const u16, hmod: *mut c_void, flags: u32) -> i32;
+    fn mciSendStringW(cmd: *const u16, ret: *mut u16, ret_len: u32, callback: *mut c_void) -> u32;
+}
+
+#[link(name = "comdlg32")]
+unsafe extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+}
+
 const IDC_ARROW: *const u16 = 32512 as *const u16;
 const IDC_IBEAM: *const u16 = 32513 as *const u16;
 const IDC_SIZEALL: *const u16 = 32646 as *const u16;
@@ -239,6 +335,10 @@ unsafe extern "system" {
     fn LoadLibraryW(path: *const u16) -> *mut c_void;
     fn GetProcAddress(hmod: *mut c_void, name: *const u8) -> *mut c_void;
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(mem: *mut c_void) -> i32;
+    fn GlobalFree(mem: *mut c_void) -> *mut c_void;
 }
 
 #[repr(C)]
@@ -269,9 +369,16 @@ const NIM_DELETE: u32 = 2;
 const NIF_MESSAGE: u32 = 0x01;
 const NIF_ICON: u32 = 0x02;
 const NIF_TIP: u32 = 0x04;
+const NIM_MODIFY: u32 = 1;
+const NIF_INFO: u32 = 0x10;
+const NIIF_INFO: u32 = 0x01;
+const NIIF_NOSOUND: u32 = 0x10;
+const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
+const SW_SHOWNOACTIVATE: i32 = 4;
 const HWND_TOPMOST: *mut c_void = -1isize as *mut c_void;
+const HWND_NOTOPMOST: *mut c_void = -2isize as *mut c_void;
 
 fn wide16(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -328,6 +435,39 @@ fn remove_tray_icon(hwnd: *mut c_void) {
     }
 }
 
+fn set_utf16(dst: &mut [u16], s: &str) {
+    for (i, c) in s.encode_utf16().take(dst.len().saturating_sub(1)).enumerate() {
+        dst[i] = c;
+    }
+}
+
+/// 通过托盘图标发一条 Windows 系统通知（Win10/11 以 toast 形式出现在通知中心；
+/// 静音由应用自己的提示音负责，避免双重声音）。
+fn notify_windows(title: &str, body: &str) {
+    let h = APP_HWND.load(Ordering::Relaxed);
+    if h == 0 || body.trim().is_empty() {
+        return;
+    }
+    let mut nid: NotifyIconData = unsafe { std::mem::zeroed() };
+    nid.cb_size = std::mem::size_of::<NotifyIconData>() as u32;
+    nid.hwnd = h as *mut c_void;
+    nid.u_id = 1;
+    nid.u_flags = NIF_INFO;
+    set_utf16(&mut nid.sz_info_title, title);
+    set_utf16(&mut nid.sz_info, body);
+    nid.dw_info_flags = NIIF_INFO | NIIF_NOSOUND;
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+    }
+}
+
+/// 提醒弹窗在屏幕工作区中的位置：水平居中、垂直略偏上（避开右下角 Windows 通知）。
+fn popup_origin(rc: &WinRect, pw: i32, ph: i32) -> (i32, i32) {
+    let x = rc.left + ((rc.right - rc.left - pw) / 2).max(0);
+    let y = rc.top + ((rc.bottom - rc.top - ph) * 42 / 100).max(0);
+    (x, y)
+}
+
 /// 主屏工作区（去掉任务栏）的逻辑高度（DIP）。
 fn work_area_h_logical(scale: f32) -> f32 {
     let mut rc = WinRect::default();
@@ -379,6 +519,254 @@ fn dpi_pixels(dip: i32, scale: f32) -> i32 {
     (dip as f32 * scale).round() as i32
 }
 
+/// 本地日期时间对应的毫秒时间戳（以本地时间直接按 UTC 纪元折算，仅用于插件内部的日区间/完成时间比较）。
+fn local_epoch_ms(d: Date, h: u32, m: u32, s: u32) -> i64 {
+    zhishi_calendar::calendar::days_from_civil(d.y, d.m, d.d) * 86_400_000
+        + (h as i64) * 3_600_000
+        + (m as i64) * 60_000
+        + (s as i64) * 1_000
+}
+
+/// 某本地日期的 `[零点, 次日零点)` 毫秒区间。
+fn day_bounds_ms(d: Date) -> (i64, i64) {
+    let start = local_epoch_ms(d, 0, 0, 0);
+    (start, start + 86_400_000)
+}
+
+/// 按原型 `evBeep` 的合成参数生成内置音色 WAV（16bit 单声道 44.1kHz）：
+/// chime=清脆钟声 (987.8 / 1318.5Hz)、bell=叮咚 (880 / 1174.7Hz)、wood=木质轻敲 (440 / 330Hz)。
+fn synth_tone_wav(kind: &str) -> Vec<u8> {
+    let notes: &[(f64, f64)] = match kind {
+        "bell" => &[(880.0, 0.0), (1174.7, 0.18)],
+        "wood" => &[(440.0, 0.0), (330.0, 0.14)],
+        _ => &[(987.8, 0.0), (1318.5, 0.16)],
+    };
+    let sr = 44100u32;
+    let total = (0.72 * sr as f64) as usize;
+    let mut pcm = vec![0f64; total];
+    for &(freq, dt) in notes {
+        let s0 = (dt * sr as f64) as usize;
+        let len = (0.47 * sr as f64) as usize;
+        for i in 0..len {
+            let idx = s0 + i;
+            if idx >= total {
+                break;
+            }
+            let t = i as f64 / sr as f64;
+            // 包络：0.02s 淡入到 0.20，随后 0.42s 指数衰减到接近 0（对应原型 Gain 曲线）
+            let env = if t < 0.02 {
+                0.20 * (t / 0.02)
+            } else if t <= 0.44 {
+                0.20 * (0.0005f64 / 0.20).powf((t - 0.02) / 0.42)
+            } else {
+                0.0
+            };
+            pcm[idx] += env * (std::f64::consts::TAU * freq * t).sin();
+        }
+    }
+    let data_len = (total * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&(sr * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for v in pcm {
+        let s = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+/// 内置音色 WAV 缓存路径（首次使用时生成到缓存目录，避免每次启动重复合成）。
+fn builtin_wav_path(kind: &str) -> Option<std::path::PathBuf> {
+    let kind = match kind {
+        "bell" => "bell",
+        "wood" => "wood",
+        _ => "chime",
+    };
+    let dir = store::cache_dir().join("sounds");
+    let path = dir.join(format!("{kind}.wav"));
+    if !path.is_file() {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&path, synth_tone_wav(kind)).ok()?;
+    }
+    Some(path)
+}
+
+fn mci_close() {
+    let cmd = wide16("close zhishi_audio");
+    unsafe {
+        mciSendStringW(cmd.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut());
+    }
+}
+
+/// 查询当前 MCI 音频总时长（毫秒）。
+fn mci_query_length() -> Option<u64> {
+    let cmd = wide16("status zhishi_audio length");
+    let mut buf = [0u16; 64];
+    let rc = unsafe { mciSendStringW(cmd.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, std::ptr::null_mut()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().parse::<u64>().ok()
+}
+
+/// 用 MCI 播放常见音频文件（mp3 / wma / m4a 等，取决于系统解码器），返回时长（毫秒）。
+fn play_mci_file(path: &std::path::Path) -> Option<u64> {
+    let p = path.to_string_lossy().replace('"', "");
+    let mut ok = unsafe {
+        let cmd = wide16(&format!("open \"{p}\" type mpegvideo alias zhishi_audio"));
+        mciSendStringW(cmd.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut()) == 0
+    };
+    if !ok {
+        let cmd = wide16(&format!("open \"{p}\" alias zhishi_audio"));
+        ok = unsafe { mciSendStringW(cmd.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut()) == 0 };
+    }
+    if !ok {
+        return None;
+    }
+    let play = wide16("play zhishi_audio");
+    let started = unsafe { mciSendStringW(play.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut()) == 0 };
+    if !started {
+        mci_close();
+        return None;
+    }
+    Some(mci_query_length().unwrap_or(1500))
+}
+
+fn stop_bg_audio() {
+    unsafe {
+        PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+    }
+    mci_close();
+}
+
+fn play_wav_file(path: &std::path::Path) {
+    let w = wide16(&path.to_string_lossy());
+    unsafe {
+        // SND_FILENAME(0x20000) | SND_ASYNC(0x1) | SND_NODEFAULT(0x2)
+        PlaySoundW(w.as_ptr(), std::ptr::null_mut(), 0x0002_0000 | 0x0001 | 0x0002);
+    }
+}
+
+/// 读取 WAV 时长（毫秒）：解析 RIFF 的 fmt（byteRate）与 data 块大小，解析失败返回 None。
+fn wav_duration_ms(path: &std::path::Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head).ok()?;
+    if &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return None;
+    }
+    let total = f.metadata().ok()?.len();
+    let mut byte_rate: u32 = 0;
+    let mut pos: u64 = 12;
+    while pos + 8 <= total {
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut ch = [0u8; 8];
+        f.read_exact(&mut ch).ok()?;
+        let sz = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
+        let body = pos + 8;
+        if &ch[0..4] == b"fmt " && sz >= 16 {
+            let mut fmt = [0u8; 16];
+            f.read_exact(&mut fmt).ok()?;
+            byte_rate = u32::from_le_bytes([fmt[8], fmt[9], fmt[10], fmt[11]]);
+        } else if &ch[0..4] == b"data" {
+            if byte_rate == 0 {
+                return None;
+            }
+            let avail = sz.min(total.saturating_sub(body));
+            let ms = avail.saturating_mul(1000) / byte_rate as u64;
+            return Some(ms.max(1));
+        }
+        pos = body + sz + (sz & 1);
+    }
+    None
+}
+
+/// 内置三音色合成 WAV 的固定时长（秒 0.72）。
+const BUILTIN_SOUND_MS: u64 = 720;
+
+/// 播放提示音：内置三音色按原型合成；custom 播放用户选择的本地音频文件（读取失败回退内置钟声）。
+/// 返回预计播放时长（毫秒），供「试听 / 停止」按钮在播放结束后复位。
+fn play_audio(kind: &str, file: &str) -> u64 {
+    stop_bg_audio();
+    if kind == "custom" {
+        let raw = file.trim();
+        if !raw.is_empty() {
+            let p = std::path::PathBuf::from(raw);
+            if p.is_file() {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "wav" {
+                    play_wav_file(&p);
+                    return wav_duration_ms(&p).unwrap_or(BUILTIN_SOUND_MS);
+                }
+                if let Some(ms) = play_mci_file(&p) {
+                    return ms.max(1);
+                }
+            }
+        }
+    }
+    if let Some(path) = builtin_wav_path(kind) {
+        play_wav_file(&path);
+    }
+    BUILTIN_SOUND_MS
+}
+
+/// 弹出系统文件选择框选择本地提示音，返回所选路径（取消返回 None）。
+fn pick_audio_dialog(owner: *mut c_void) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    let filter: Vec<u16> = "音频文件\0*.wav;*.mp3;*.wma;*.m4a;*.aac;*.flac;*.ogg\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "选择提示音音频".encode_utf16().chain(std::iter::once(0)).collect();
+    let def_ext: Vec<u16> = "mp3".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner,
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: 0x0000_0008 | 0x0000_1000 | 0x0000_0800, // NOCHANGEDIR | FILEMUSTEXIST | PATHMUSTEXIST
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: def_ext.as_ptr(),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
 fn write_bmp(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> std::io::Result<()> {
     let row = w as usize * 4;
     let data_size = row * h as usize;
@@ -426,6 +814,9 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
     let (today, hms) = now_parts();
     let mut ui = Ui::new(today, hms);
     ui.hms = hms;
+    let cfg0 = store::load();
+    ui.chime = cfg0.chime.clone();
+    ui.default_time = cfg0.default_time.clone().unwrap_or_else(|| "09:00".into());
     if let Ok(t) = std::env::var("ZHISHI_THEME") {
         ui.theme = theme::theme_index(&t);
     }
@@ -471,7 +862,7 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
 
     let with_wx = matches!(
         state.as_str(),
-        "ok" | "hover" | "wxc" | "wxw" | "wxw_h" | "wxw_small" | "wxw_h_small" | "pick_y" | "pick_m"
+        "ok" | "hover" | "wxc" | "wxw" | "wxw_h" | "wxw_small" | "wxw_h_small" | "pick_y" | "pick_m" | "evtip"
     );
     if with_wx {
         ui.wx = zhishi_calendar::ui::WxView::Ok(zhishi_calendar::wx::mock());
@@ -487,8 +878,193 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
         ui.hover_wx = true;
     }
 
+    // 记事插件截图：ZHISHI_EVENTS=1 时真实加载插件 DLL（ZHISHI_EVENTS_DLL 指定路径），按当前月填充徽标
+    let mut _ev_holder: Option<plugins::Events> = None;
+    if std::env::var("ZHISHI_EVENTS").as_deref() == Ok("1") {
+        if let Some(ev) = plugins::Events::load() {
+            let info = ev.call("info", &serde_json::json!({}));
+            ui.ev_count = info.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if let Some(dt) = info.get("defaultTime").and_then(|v| v.as_str()) {
+                ui.default_time = dt.to_string();
+            }
+            ui.ev_mem = plugins::mem_label(ev.dll_bytes);
+            ui.events_on = true;
+            let first = Date::new(ui.view_y, ui.view_m, 1);
+            let start = first.add_days(-(first.weekday_mon0() as i64));
+            let end = start.add_days(41);
+            let res = ev.call(
+                "badge",
+                &serde_json::json!({
+                    "from": zhishi_calendar::ui::day_key(start),
+                    "to": zhishi_calendar::ui::day_key(end),
+                }),
+            );
+            if let Some(map) = res.get("counts").and_then(|v| v.as_object()) {
+                for (k, v) in map {
+                    if let Some(n) = v.as_u64() {
+                        ui.ev_counts.insert(k.clone(), n as u32);
+                    }
+                }
+            }
+            _ev_holder = Some(ev);
+        }
+    }
+
+    // 记事独立窗口截图：ZHISHI_STATE=evwin|evnew|evpopup|evchime|evconfirm|evcal|evlunar|evtime（配 ZHISHI_EVENTS=1 用真实数据）
+    let ev_state = matches!(
+        state.as_str(),
+        "evwin" | "evnew" | "evpopup" | "evchime" | "evconfirm" | "evcal" | "evlunar" | "evtime"
+    );
+    let mut evui: Option<EvUi> = None;
+    if ev_state {
+        let mut e = EvUi::new();
+        e.today = today;
+        e.hms = hms;
+        e.now = 0.0;
+        if let Some(holder) = _ev_holder.as_ref() {
+            let info = holder.call("info", &serde_json::json!({}));
+            e.set_info(
+                info.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                info.get("defaultTime").and_then(|v| v.as_str()).unwrap_or("09:00"),
+            );
+            let (ds, de) = day_bounds_ms(today);
+            let res = holder.call(
+                "list",
+                &serde_json::json!({
+                    "today": zhishi_calendar::ui::day_key(today),
+                    "dayStartMs": ds,
+                    "dayEndMs": de,
+                }),
+            );
+            e.set_list(&res);
+        }
+        match state.as_str() {
+            "evwin" => e.open_list(),
+            "evnew" => e.open_new("remind", None),
+            "evpopup" => {
+                e.open_list();
+                e.show_popup(
+                    evui::Popup {
+                        items: vec![evui::PopupItem {
+                            event_id: "e1".into(),
+                            day: zhishi_calendar::ui::day_key(today),
+                            key: format!("{}|e1|t", zhishi_calendar::ui::day_key(today)),
+                            title: std::env::var("ZHISHI_SHOT_TITLE").unwrap_or_else(|_| "交房租".into()),
+                            kind: "todo".into(),
+                            time: std::env::var("ZHISHI_SHOT_TIME").unwrap_or_else(|_| "09:00".into()),
+                            sound: true,
+                            from_snooze: false,
+                        }],
+                        chime: false,
+                        chime_sound: "chime".into(),
+                        today,
+                    },
+                    0.0,
+                    false,
+                );
+            }
+            "evchime" => {
+                e.open_list();
+                e.show_popup(
+                    evui::Popup {
+                        items: Vec::new(),
+                        chime: true,
+                        chime_sound: "chime".into(),
+                        today,
+                    },
+                    0.0,
+                    false,
+                );
+            }
+            "evconfirm" => {
+                e.open_list();
+                e.confirm = Some(evui::Confirm {
+                    id: "e1".into(),
+                    key: zhishi_calendar::ui::day_key(today),
+                    title: "交房租".into(),
+                    meta: "12月25日 09:00".into(),
+                });
+            }
+            "evcal" => {
+                e.open_new("remind", None);
+                e.focus = evui::Focus::Date;
+                e.open_pick(evui::Pick::Date);
+            }
+            "evlunar" => {
+                e.open_new("remind", None);
+                if let Some(d) = e.draft.as_mut() {
+                    d.cal = "lunar".into();
+                    d.lm = 12;
+                    d.ld = 8;
+                }
+                e.focus = evui::Focus::None;
+                e.open_pick(evui::Pick::LunarDay);
+            }
+            "evtime" => {
+                e.open_new("remind", None);
+                e.focus = evui::Focus::Time;
+                e.open_pick(evui::Pick::Time);
+            }
+            _ => {}
+        }
+        // README 宣传截图预填草稿（仅在 ZHISHI_CAPTURE 离屏模式生效）
+        if let Some(d) = e.draft.as_mut() {
+            let mut changed = false;
+            if let Ok(t) = std::env::var("ZHISHI_SHOT_TITLE") {
+                d.title = t;
+                changed = true;
+            }
+            if let Ok(n) = std::env::var("ZHISHI_SHOT_NOTE") {
+                d.note = n;
+                changed = true;
+            }
+            if let Ok(tm) = std::env::var("ZHISHI_SHOT_TIME") {
+                d.time = tm;
+                changed = true;
+            }
+            if changed {
+                e.focus = evui::Focus::None;
+            }
+        }
+        evui = Some(e);
+    }
+
+    // 日历悬停气泡截图：ZHISHI_STATE=evtip + ZHISHI_EVENTS=1，悬停今天格子并填充当天事项
+    if state == "evtip" && ui.events_on {
+        if let Some(ev) = _ev_holder.as_ref() {
+            let res = ev.call(
+                "day",
+                &serde_json::json!({ "date": zhishi_calendar::ui::day_key(today) }),
+            );
+            if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let open_count = res.get("openCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let done_count = res.get("doneCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let mut items = Vec::new();
+                if let Some(arr) = res.get("open").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        items.push((
+                            v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            v.get("type").and_then(|x| x.as_str()).unwrap_or("todo").to_string(),
+                            v.get("time").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        ));
+                    }
+                }
+                ui.ev_tip = Some(EvTip {
+                    date: today,
+                    open_count,
+                    done_count,
+                    items,
+                });
+            }
+        }
+        if let Some(idx) = ui.cells.iter().position(|c| c.date == today) {
+            ui.hover = Some(Hot::Cell(idx));
+        }
+    }
+
     match state.as_str() {
-        "settings" | "settings_city" | "settings_sug" | "settings_sug6" | "about" | "settings_help" => {
+        "settings" | "settings_city" | "settings_sug" | "settings_sug6" | "about" | "settings_help" | "features"
+        | "features_pick" | "features_hour" | "features_custom" | "features_del" | "features_play" => {
             use zhishi_calendar::ui_settings::{Settings, StTab, WxMode};
             let mut st = Settings::new(WxMode::Auto, "北京");
             st.geo_failed = true;
@@ -496,9 +1072,35 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
             let auto_on = std::env::var("ZHISHI_AUTOSTART").as_deref() != Ok("0");
             ui.auto_start = auto_on;
             st.auto_start = auto_on;
+            st.ev_on = ui.events_on;
+            st.ev_mem = ui.ev_mem.clone();
+            st.ev_count = ui.ev_count;
+            st.chime = ui.chime.clone();
+            st.default_time = ui.default_time.clone();
             match state.as_str() {
                 "settings_city" => {
                     st.mode = WxMode::City;
+                }
+                "features" | "features_pick" | "features_hour" | "features_custom" | "features_del" | "features_play" => {
+                    st.tab = StTab::Features;
+                    st.chime.on = true;
+                    if state == "features_custom" || state == "features_del" {
+                        st.chime.files = vec![
+                            r"D:\Music\周杰伦 - 晴天.mp3".to_string(),
+                            r"D:\Music\Taylor Swift - Love Story.wav".to_string(),
+                            r"D:\Music\夜的钢琴曲五.flac".to_string(),
+                        ];
+                        st.chime.sound = "custom".into();
+                        st.chime.file = st.chime.files[0].clone();
+                    }
+                    if state == "features_del" {
+                        st.confirm_del = Some(st.chime.files[0].clone());
+                    }
+                    if state == "features_pick" {
+                        st.pick = Some(zhishi_calendar::ui_settings::StPickKind::DefaultTime);
+                    } else if state == "features_hour" {
+                        st.pick = Some(zhishi_calendar::ui_settings::StPickKind::StartHour);
+                    }
                 }
                 "settings_sug" => {
                     st.mode = WxMode::City;
@@ -539,6 +1141,10 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
                 st.scroll = v.parse::<f32>().unwrap_or(0.0);
             }
             ui.settings = Some(st);
+            if state == "features_play" {
+                ui.sound_playing = true;
+                ui.sound_until = ui.now + 60.0;
+            }
             if state == "settings_help" {
                 ui.hover = Some(zhishi_calendar::interact::Hot::Help);
             }
@@ -567,6 +1173,9 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
         "wxc" => (236.0, 270.0),
         "wxw" => (452.0, 440.0),
         "wxw_h" => (452.0, 378.0),
+        "evwin" | "evnew" | "evpopup" | "evchime" | "evconfirm" | "evcal" | "evlunar" | "evtime" => {
+            (evui::WIN_W, evui::WIN_H)
+        }
         _ => (ui.panel_w(), zhishi_calendar::ui::panel_height(&painter, &ui)),
     };
     let pw = dpi_pixels(lw as i32, scale) as u32;
@@ -584,6 +1193,11 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
                 if let zhishi_calendar::ui::WxView::Ok(w) = &ui.wx {
                     let tab = if state == "wxw" { WxTab::Daily } else { WxTab::Hourly };
                     zhishi_calendar::ui_wx::draw_wx_window(&painter, s, &ui, 0.0, 0.0, 452.0, w, tab, false, false);
+                }
+            }
+            "evwin" | "evnew" | "evpopup" | "evchime" | "evconfirm" | "evcal" | "evlunar" | "evtime" => {
+                if let Some(e) = evui.as_mut() {
+                    e.draw(&painter, s);
                 }
             }
             _ => zhishi_calendar::ui::draw(&painter, s, &ui),
@@ -622,6 +1236,12 @@ struct App {
 
     // 网络 / 持久化
     cfg: store::SavedConfig,
+    /// 上次检查 `config.json` 外部修改的时间（节流）
+    last_cfg_check: Option<Instant>,
+    /// 上次见到的 `config.json` 文件指纹（外部修改热加载）
+    cfg_sig: Option<(u128, u64)>,
+    /// 上次见到的 `notes.json` 文件指纹（外部修改后自动刷新记事列表与徽标）
+    notes_sig: Option<(u128, u64)>,
     city: api::City,
     mock_mode: bool,
     tx: Sender<NetMsg>,
@@ -648,6 +1268,35 @@ struct App {
 
     /// 上次检查系统深浅色（跟随系统时周期刷新）
     last_theme_check: Option<Instant>,
+    /// 「记事」插件实例（启用后才加载 DLL；关闭即卸载）
+    events: Option<plugins::Events>,
+    /// 日历徽标缓存对应的年月（`view_y, view_m`）
+    ev_range: Option<(i32, u32)>,
+    /// 记事独立窗口状态与窗口句柄
+    ev: EvUi,
+    ev_hwnd: *mut c_void,
+    ev_dragging: bool,
+    ev_drag_cursor: (i32, i32),
+    ev_drag_win: (i32, i32),
+    ev_tracking: bool,
+    /// 记事窗口是否已定位（首次显示居中，之后保留用户拖动后的位置）
+    ev_positioned: bool,
+    /// 记事窗口当前是否处于置顶（到点弹窗期间临时置顶，弹窗关闭后恢复普通层级）
+    ev_topmost: bool,
+    /// 到点提醒独立弹窗（自己的小窗口，不弹出记事本窗口）
+    pop: EvUi,
+    pop_hwnd: *mut c_void,
+    pop_showing: bool,
+    pop_tracking: bool,
+    pop_scale: f32,
+    /// 记事窗口所在显示器的缩放（跨屏时可能与主窗口不同）
+    ev_scale: f32,
+    /// 上次提醒 tick 的本地分钟（避免同一分钟重复调用插件 / 重复整点报时）
+    last_tick_min: Option<i64>,
+    /// 请求打开自定义提示音文件选择框（在借用释放后的渲染循环里执行模态对话框）
+    pending_audio_pick: bool,
+    /// 日历悬停气泡缓存对应的日期键
+    ev_tip_key: Option<String>,
     /// 正在退出：已还原时钟并卸载钩子，禁止任何再次附着（消息循环收尾还会再跑一帧 render）
     quitting: bool,
 
@@ -664,7 +1313,748 @@ impl App {
     }
 
     fn sync_now(&mut self) {
-        self.ui.now = self.now();
+        let n = self.now();
+        self.ui.now = n;
+        self.ev.now = n;
+        self.pop.now = n;
+    }
+
+    /// 刷新当前显示月份的日历徽标（插件未加载时清空）；`force` 忽略年月缓存。
+    fn ev_refresh_counts(&mut self, force: bool) {
+        let Some(ev) = self.events.as_ref() else {
+            if !self.ui.ev_counts.is_empty() {
+                self.ui.ev_counts.clear();
+                self.ui.rebuild();
+            }
+            self.ev_range = None;
+            return;
+        };
+        let key = (self.ui.view_y, self.ui.view_m);
+        if !force && self.ev_range == Some(key) {
+            return;
+        }
+        let first = Date::new(key.0, key.1, 1);
+        let start = first.add_days(-(first.weekday_mon0() as i64));
+        let end = start.add_days(41);
+        let arg = serde_json::json!({
+            "from": zhishi_calendar::ui::day_key(start),
+            "to": zhishi_calendar::ui::day_key(end),
+        });
+        let res = ev.call("badge", &arg);
+        let mut counts = std::collections::HashMap::new();
+        if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if let Some(map) = res.get("counts").and_then(|v| v.as_object()) {
+                for (k, v) in map {
+                    if let Some(n) = v.as_u64() {
+                        if n > 0 {
+                            counts.insert(k.clone(), n as u32);
+                        }
+                    }
+                }
+            }
+        }
+        if counts != self.ui.ev_counts {
+            self.ui.ev_counts = counts;
+            self.ui.rebuild();
+        }
+        self.ev_range = Some(key);
+    }
+
+    /// 内部保存配置并同步指纹，避免下一轮每秒检查把自己刚写的文件误判为外部修改而多跑一遍重载。
+    fn save_cfg(&mut self) {
+        store::save(&self.cfg);
+        self.cfg_sig = store::file_sig(&store::config_path());
+    }
+
+    /// 启用 / 关闭记事插件：启用时 `LoadLibraryW` 加载 DLL，关闭时立即卸载并释放内存。
+    fn ev_set_enabled(&mut self, on: bool) {
+        self.cfg.events_enabled = on;
+        self.save_cfg();
+        if on {
+            if self.events.is_none() {
+                match plugins::Events::load() {
+                    Some(ev) => {
+                        self.ui.ev_mem = plugins::mem_label(ev.dll_bytes);
+                        self.ui.events_on = true;
+                        self.events = Some(ev);
+                        self.last_tick_min = None;
+                        self.ev_sync_info();
+                        self.ev_push_settings();
+                    }
+                    None => {
+                        // DLL 缺失 / ABI 不符 / 数据目录不可写：回退为关闭，避免开关显示与状态不符
+                        self.cfg.events_enabled = false;
+                        self.save_cfg();
+                        self.ui.events_on = false;
+                        self.ui.ev_mem = "未加载 · 0 占用".into();
+                        self.ui.ev_count = 0;
+                        if let Some(st) = &mut self.ui.settings {
+                            st.ev_on = false;
+                        }
+                        self.ev_refresh_counts(true);
+                        wake_ui();
+                        return;
+                    }
+                }
+            }
+            self.ui.events_on = true;
+            self.ev_refresh_counts(true);
+        } else {
+            self.pop_hide();
+            self.ev_hide_window();
+            self.ev.trigger_close();
+            self.ev.items.clear();
+            self.ev.count = 0;
+            self.ev_tip_key = None;
+            self.ui.ev_tip = None;
+            self.last_tick_min = None;
+            self.events = None;
+            self.ui.events_on = false;
+            self.ui.ev_mem = "未加载 · 0 占用".into();
+            self.ui.ev_count = 0;
+            self.ev_refresh_counts(true);
+        }
+        if let Some(st) = &mut self.ui.settings {
+            st.ev_on = self.ui.events_on;
+            st.ev_mem = self.ui.ev_mem.clone();
+            st.ev_count = self.ui.ev_count;
+            st.chime = self.ui.chime.clone();
+            st.default_time = self.ui.default_time.clone();
+        }
+        wake_ui();
+    }
+
+    // ------------------------------------------------------------------
+    // 记事插件宿主联动
+    // ------------------------------------------------------------------
+
+    /// 从插件 `info` 同步条数（整点报时配置由宿主独立维护，不再从插件读取）。
+    fn ev_sync_info(&mut self) {
+        let info = match self.events.as_ref() {
+            Some(ev) => ev.call("info", &serde_json::json!({})),
+            None => return,
+        };
+        if !info.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return;
+        }
+        let count = info.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        self.ui.ev_count = count;
+        // 首次升级迁移：宿主配置尚未记录全天提醒时刻时，沿用旧版存在插件里的值
+        if self.cfg.default_time.is_none() {
+            if let Some(dt) = info.get("defaultTime").and_then(|v| v.as_str()) {
+                if evui::parse_hhmm(dt).is_some() {
+                    self.ui.default_time = dt.to_string();
+                    self.cfg.default_time = Some(self.ui.default_time.clone());
+                    self.save_cfg();
+                }
+            }
+        }
+        self.ev.set_info(count, &self.ui.default_time);
+        self.ev.default_time = self.ui.default_time.clone();
+        if let Some(st) = &mut self.ui.settings {
+            st.ev_count = count;
+            st.chime = self.ui.chime.clone();
+            st.default_time = self.ui.default_time.clone();
+        }
+        self.notes_sig = store::file_sig(&store::notes_path());
+    }
+
+    /// 把全天提醒时刻同步给插件，并关闭插件内部的整点报时（报时由宿主独立负责，避免双响）。
+    fn ev_push_settings(&mut self) {
+        if let Some(ev) = self.events.as_ref() {
+            let arg = serde_json::json!({
+                "chime": {"on": false, "from": 7, "to": 23, "minute": 0, "sound": "chime"},
+                "defaultTime": self.ui.default_time,
+            });
+            let _ = ev.call("chime_set", &arg);
+        }
+    }
+
+    /// 重新拉取记事列表填进记事窗口（不改变当前模式）。
+    fn ev_reload_list(&mut self) {
+        let (today, hms) = now_parts();
+        self.ev.set_today(today);
+        self.ev.hms = hms;
+        let (ds, de) = day_bounds_ms(today);
+        let res = match self.events.as_ref() {
+            Some(ev) => ev.call(
+                "list",
+                &serde_json::json!({
+                    "today": zhishi_calendar::ui::day_key(today),
+                    "dayStartMs": ds,
+                    "dayEndMs": de,
+                }),
+            ),
+            None => return,
+        };
+        if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            self.ev.set_list(&res);
+        }
+        self.notes_sig = store::file_sig(&store::notes_path());
+    }
+
+    /// 记事数据变更后：同步条数、刷新日历徽标、失效悬停气泡并触发重绘。
+    fn ev_after_mutation(&mut self) {
+        self.ev_sync_info();
+        self.ev_refresh_counts(true);
+        self.ev_tip_key = None;
+        self.ui.ev_tip = None;
+        wake_ui();
+    }
+
+    /// 首次显示居中定位；`popup=true` 时置顶（到点提醒/整点报时），否则回到普通层级。
+    fn ev_show_window(&mut self, popup: bool) {
+        let hwnd = self.ev_hwnd;
+        if hwnd.is_null() {
+            return;
+        }
+        self.ev_topmost = popup;
+        let sc = self.scale;
+        let w = dpi_pixels(evui::WIN_W.round() as i32, sc);
+        let h = (evui::WIN_H * sc).round() as i32;
+        unsafe {
+            if !self.ev_positioned {
+                let mut rc = WinRect::default();
+                SystemParametersInfoW(0x0030 /*SPI_GETWORKAREA*/, 0, &mut rc as *mut WinRect as *mut c_void, 0);
+                let x = rc.left + ((rc.right - rc.left - w) / 2).max(0);
+                let y = rc.top + ((rc.bottom - rc.top - h) / 2).max(0);
+                SetWindowPos(
+                    hwnd,
+                    if popup { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_SHOWWINDOW,
+                );
+                self.ev_positioned = true;
+            } else {
+                SetWindowPos(
+                    hwnd,
+                    if popup { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+            ShowWindow(hwnd, SW_SHOW);
+            // 后台弹出（到点提醒）时直接 SetForegroundWindow 可能被系统拒绝：临时挂接当前前台线程的输入队列
+            let fg = GetForegroundWindow();
+            let my_tid = GetCurrentThreadId();
+            let fg_tid = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
+            let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0;
+            SetForegroundWindow(hwnd);
+            if attached {
+                AttachThreadInput(my_tid, fg_tid, 0);
+            }
+        }
+        wake_ui();
+    }
+
+    fn ev_hide_window(&mut self) {
+        let hwnd = self.ev_hwnd;
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        if self.ev_dragging {
+            unsafe { ReleaseCapture() };
+        }
+        self.ev_topmost = false;
+        self.ev_dragging = false;
+        self.ev_tracking = false;
+        self.ev.pointer_leave();
+        self.ev.down = None;
+    }
+
+    /// 打开记事窗口：`kind=Some` 新建指定类型（`date` 为预填日期），否则打开列表。
+    fn open_events(&mut self, kind: Option<&str>, date: Option<Date>) {
+        if !self.ui.events_on || self.events.is_none() {
+            self.open_settings_features();
+            return;
+        }
+        self.sync_now();
+        self.ev_sync_info();
+        self.ev_reload_list();
+        match kind {
+            Some(k) => self.ev.open_new(k, date),
+            None => self.ev.open_list(),
+        }
+        self.ev_show_window(false);
+    }
+
+    /// 打开设置并切到「功能」页（启用插件 / 记事插件设置入口）。
+    fn open_settings_features(&mut self) {
+        self.sync_now();
+        self.show_panel();
+        self.ui.open_settings();
+        if let Some(st) = &mut self.ui.settings {
+            st.tab = StTab::Features;
+            st.scroll = 0.0;
+        }
+        wake_ui();
+    }
+
+    /// 每分钟一次：宿主整点报时（独立于记事插件）+ 插件到点提醒，合并弹窗/响铃/系统通知。
+    fn ev_tick(&mut self) {
+        let (today, hms) = now_parts();
+        let stamp = zhishi_calendar::calendar::days_from_civil(today.y, today.m, today.d) * 1440
+            + (hms.0 as i64) * 60
+            + hms.1 as i64;
+        if self.last_tick_min == Some(stamp) {
+            return;
+        }
+        self.last_tick_min = Some(stamp);
+
+        // 整点报时：宿主独立调度（记事插件关闭时也生效）
+        let chime_cfg = self.ui.chime.clone();
+        let chime = chime_cfg.on
+            && hms.0 <= 23
+            && hms.0 >= chime_cfg.from.min(23)
+            && hms.0 <= chime_cfg.to.min(23)
+            && hms.1 == chime_cfg.minute.min(59);
+
+        let mut items: Vec<evui::PopupItem> = Vec::new();
+        if self.ui.events_on {
+            let res = match self.events.as_ref() {
+                Some(ev) => Some(ev.call(
+                    "tick",
+                    &serde_json::json!({
+                        "date": zhishi_calendar::ui::day_key(today),
+                        "h": hms.0,
+                        "m": hms.1,
+                    }),
+                )),
+                None => None,
+            };
+            if let Some(res) = res {
+                if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let due: Vec<serde_json::Value> = res
+                        .get("due")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let s = |v: &serde_json::Value, k: &str| -> String {
+                        v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+                    };
+                    for d in &due {
+                        let sound = d.get("sound").and_then(|v| v.as_bool()).unwrap_or(false);
+                        items.push(evui::PopupItem {
+                            event_id: s(d, "eventId"),
+                            day: s(d, "day"),
+                            key: s(d, "key"),
+                            title: s(d, "title"),
+                            kind: {
+                                let k = s(d, "type");
+                                if k.is_empty() { "remind".to_string() } else { k }
+                            },
+                            time: s(d, "time"),
+                            sound,
+                            from_snooze: d.get("fromSnooze").and_then(|v| v.as_bool()).unwrap_or(false),
+                        });
+                    }
+                }
+            }
+        }
+        if items.is_empty() && !chime {
+            return;
+        }
+        let ring = chime || items.iter().any(|i| i.sound);
+        let chime_sound = chime_cfg.sound.clone();
+
+        // Windows 系统通知（与提醒弹窗、提示音同时发出）
+        let note_title = if chime && items.is_empty() {
+            "知时日历 · 整点报时".to_string()
+        } else {
+            "知时日历 · 事项提醒".to_string()
+        };
+        let mut note_body = if !items.is_empty() {
+            if items.len() == 1 {
+                let it = &items[0];
+                format!(
+                    "{}（{}）",
+                    it.title,
+                    if it.time.is_empty() { "全天".to_string() } else { it.time.clone() }
+                )
+            } else {
+                let names: Vec<String> = items.iter().take(3).map(|i| i.title.clone()).collect();
+                let more = if items.len() > 3 {
+                    format!(" 等 {} 项", items.len())
+                } else {
+                    String::new()
+                };
+                format!("{} 项事项到点提醒：{}{}", items.len(), names.join("、"), more)
+            }
+        } else {
+            format!("现在是 {:02}:{:02} 整点", hms.0, hms.1)
+        };
+        if chime && !items.is_empty() {
+            note_body.push_str(" · 整点报时");
+        }
+        notify_windows(&note_title, &note_body);
+
+        // 已有未关闭的提醒弹窗：合并展示（旧项在前），避免新到点的事项把未处理的旧提醒顶掉
+        if let Some(old) = self.pop.popup.as_ref() {
+            let mut merged: Vec<evui::PopupItem> = old.items.clone();
+            for it in items {
+                if !merged.iter().any(|m| m.key == it.key) {
+                    merged.push(it);
+                }
+            }
+            items = merged;
+        }
+
+        let now = self.now();
+        let popup = evui::Popup {
+            items,
+            chime,
+            chime_sound,
+            today,
+        };
+        // 提醒只弹出自己的小窗口，不打开/拉出记事本窗口
+        self.pop.set_today(today);
+        self.pop.hms = hms;
+        self.pop.now = now;
+        self.pop.show_popup(popup, now, true);
+        self.pop_show();
+        if ring {
+            // 与原型一致：事项响铃沿用整点报时设置的音色（含自定义本地音频）
+            self.ui.sound_playing = false;
+            self.ui.sound_until = 0.0;
+            play_audio(&chime_cfg.sound, &chime_cfg.file);
+        }
+    }
+
+    /// 显示/更新独立提醒弹窗（屏幕工作区居中，置顶且不抢焦点）。
+    fn pop_show(&mut self) {
+        let hwnd = self.pop_hwnd;
+        if hwnd.is_null() || self.pop.popup.is_none() {
+            return;
+        }
+        self.pop_showing = true;
+        let sc = unsafe {
+            let d = GetDpiForWindow(hwnd);
+            if d != 0 { dpi_scale(d) } else { self.scale }
+        };
+        self.pop_scale = sc;
+        let (wl, hl) = self
+            .pop
+            .popup
+            .as_ref()
+            .map(EvUi::popup_card_size)
+            .unwrap_or((evui::POPUP_W, 186.0));
+        let pw = (wl * sc).round().max(1.0) as i32;
+        let ph = (hl * sc).round().max(1.0) as i32;
+        let mut rc = WinRect::default();
+        unsafe {
+            SystemParametersInfoW(0x0030 /*SPI_GETWORKAREA*/, 0, &mut rc as *mut WinRect as *mut c_void, 0);
+        }
+        let (x, y) = popup_origin(&rc, pw, ph);
+        unsafe {
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        wake_ui();
+    }
+
+    /// 隐藏提醒弹窗并清空其状态。
+    fn pop_hide(&mut self) {
+        let hwnd = self.pop_hwnd;
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        self.pop_showing = false;
+        self.pop_tracking = false;
+        self.pop.popup = None;
+        self.pop.pointer_leave();
+        self.pop.down = None;
+    }
+
+    /// 处理提醒弹窗按钮产生的动作（稍后提醒 / 完成 / 知道了）。
+    fn flush_pop_acts(&mut self) {
+        let acts = self.pop.take_acts();
+        for act in acts {
+            match act {
+                evui::Act::CloseWindow => self.pop_hide(),
+                evui::Act::Snooze { event_id, day, key, sound } => {
+                    let (today, hms) = now_parts();
+                    let res = match self.events.as_ref() {
+                        Some(ev) => ev.call(
+                            "snooze",
+                            &serde_json::json!({
+                                "eventId": event_id,
+                                "day": day,
+                                "key": key,
+                                "sound": sound,
+                                "minutes": 10,
+                                "now": {
+                                    "date": zhishi_calendar::ui::day_key(today),
+                                    "h": hms.0,
+                                    "m": hms.1,
+                                },
+                            }),
+                        ),
+                        None => serde_json::Value::Null,
+                    };
+                    if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) && self.ev.opened {
+                        let now = self.now();
+                        self.ev.toast("已稍后提醒：10 分钟后", now);
+                    }
+                }
+                evui::Act::Toggle { id, key, done, title } => {
+                    let (today, hms) = now_parts();
+                    let now_ms = local_epoch_ms(today, hms.0, hms.1, hms.2);
+                    let res = match self.events.as_ref() {
+                        Some(ev) => ev.call(
+                            "toggle",
+                            &serde_json::json!({
+                                "id": id,
+                                "key": key,
+                                "done": done,
+                                "nowMs": now_ms,
+                            }),
+                        ),
+                        None => serde_json::Value::Null,
+                    };
+                    if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        if self.ev.opened {
+                            self.ev_reload_list();
+                        }
+                        self.ev_after_mutation();
+                        if self.ev.opened {
+                            let msg = if done {
+                                if title.is_empty() {
+                                    "已完成".to_string()
+                                } else {
+                                    format!("已完成「{}」", title)
+                                }
+                            } else {
+                                "已恢复为未完成".to_string()
+                            };
+                            let now = self.now();
+                            self.ev.toast(msg, now);
+                        }
+                    } else if self.ev.opened {
+                        let msg = res
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("操作失败")
+                            .to_string();
+                        let now = self.now();
+                        self.ev.toast(msg, now);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.pop.popup.is_none() && self.pop_showing {
+            self.pop_hide();
+        }
+    }
+
+    /// 日历格子悬停气泡：按悬停日期查插件 `day`，填充 `ui.ev_tip`（仅在日期变化时查询）。
+    fn ev_sync_tip(&mut self) {
+        let want = if self.ui.events_on
+            && self.events.is_some()
+            && self.ui.settings.is_none()
+            && self.ui.wxw.is_none()
+        {
+            match self.ui.hover {
+                Some(Hot::Cell(i)) => self.ui.cells.get(i).map(|c| c.date),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let key = want.map(zhishi_calendar::ui::day_key);
+        if key == self.ev_tip_key {
+            return;
+        }
+        self.ev_tip_key = key.clone();
+        self.ui.ev_tip = None;
+        let (Some(key), Some(date)) = (key, want) else { return };
+        let res = match self.events.as_ref() {
+            Some(ev) => ev.call("day", &serde_json::json!({ "date": key })),
+            None => return,
+        };
+        if !res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return;
+        }
+        let open_count = res.get("openCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let done_count = res.get("doneCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        if open_count == 0 {
+            return;
+        }
+        let mut items = Vec::new();
+        if let Some(arr) = res.get("open").and_then(|v| v.as_array()) {
+            for v in arr {
+                items.push((
+                    v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    v.get("type").and_then(|x| x.as_str()).unwrap_or("todo").to_string(),
+                    v.get("time").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                ));
+            }
+        }
+        self.ui.ev_tip = Some(EvTip {
+            date,
+            open_count,
+            done_count,
+            items,
+        });
+    }
+
+    /// 处理记事窗口交互产生的动作。
+    fn flush_ev_acts(&mut self) {
+        let acts = self.ev.take_acts();
+        for act in acts {
+            match act {
+                evui::Act::CloseWindow => self.ev_hide_window(),
+                evui::Act::RequestList => self.ev_reload_list(),
+                evui::Act::LoadEdit(id) => {
+                    let res = match self.events.as_ref() {
+                        Some(ev) => ev.call("get", &serde_json::json!({ "id": id })),
+                        None => serde_json::Value::Null,
+                    };
+                    if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        if let Some(evv) = res.get("event") {
+                            self.ev.open_edit(evv);
+                        }
+                    } else {
+                        let msg = res
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("打开失败")
+                            .to_string();
+                        let now = self.now();
+                        self.ev.toast(msg, now);
+                    }
+                }
+                evui::Act::Save(draft) => {
+                    let added = draft.id.is_none();
+                    let res = match self.events.as_ref() {
+                        Some(ev) => ev.call("save", &serde_json::json!({ "event": draft.to_json() })),
+                        None => serde_json::Value::Null,
+                    };
+                    if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        self.ev.mode = evui::Mode::List;
+                        self.ev.draft = None;
+                        self.ev.focus = evui::Focus::None;
+                        self.ev_reload_list();
+                        self.ev_after_mutation();
+                        let now = self.now();
+                        self.ev.toast(if added { "已添加记事" } else { "已保存" }, now);
+                    } else {
+                        let msg = res
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("保存失败")
+                            .to_string();
+                        let now = self.now();
+                        self.ev.toast(msg, now);
+                    }
+                }
+                evui::Act::Delete(id) => {
+                    let res = match self.events.as_ref() {
+                        Some(ev) => ev.call("delete", &serde_json::json!({ "id": id })),
+                        None => serde_json::Value::Null,
+                    };
+                    if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        self.ev_reload_list();
+                        self.ev_after_mutation();
+                        let now = self.now();
+                        self.ev.toast("已删除", now);
+                    } else {
+                        let msg = res
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("删除失败")
+                            .to_string();
+                        let now = self.now();
+                        self.ev.toast(msg, now);
+                    }
+                }
+                evui::Act::Toggle { id, key, done, title } => {
+                    let (today, hms) = now_parts();
+                    let now_ms = local_epoch_ms(today, hms.0, hms.1, hms.2);
+                    let res = match self.events.as_ref() {
+                        Some(ev) => ev.call(
+                            "toggle",
+                            &serde_json::json!({
+                                "id": id,
+                                "key": key,
+                                "done": done,
+                                "nowMs": now_ms,
+                            }),
+                        ),
+                        None => serde_json::Value::Null,
+                    };
+                    if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        self.ev_reload_list();
+                        self.ev_after_mutation();
+                        let msg = if done {
+                            if title.is_empty() {
+                                "已完成".to_string()
+                            } else {
+                                format!("已完成「{}」", title)
+                            }
+                        } else {
+                            "已恢复为未完成".to_string()
+                        };
+                        let now = self.now();
+                        self.ev.toast(msg, now);
+                    } else {
+                        let msg = res
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("操作失败")
+                            .to_string();
+                        let now = self.now();
+                        self.ev.toast(msg, now);
+                    }
+                }
+                evui::Act::Snooze {
+                    event_id,
+                    day,
+                    key,
+                    sound,
+                } => {
+                    let (today, hms) = now_parts();
+                    let res = match self.events.as_ref() {
+                        Some(ev) => ev.call(
+                            "snooze",
+                            &serde_json::json!({
+                                "eventId": event_id,
+                                "day": day,
+                                "key": key,
+                                "sound": sound,
+                                "minutes": 10,
+                                "now": {
+                                    "date": zhishi_calendar::ui::day_key(today),
+                                    "h": hms.0,
+                                    "m": hms.1,
+                                },
+                            }),
+                        ),
+                        None => serde_json::Value::Null,
+                    };
+                    if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        let now = self.now();
+                        self.ev.toast("已稍后提醒：10 分钟后", now);
+                    }
+                }
+                evui::Act::PlaySound(sound) => {
+                    let file = self.ui.chime.file.clone();
+                    self.ui.sound_playing = false;
+                    self.ui.sound_until = 0.0;
+                    play_audio(&sound, &file);
+                }
+            }
+        }
     }
 
     /// 指定布局偏好（0=自动 1=竖版 2=左右）下实际是否使用左右布局。
@@ -687,6 +2077,23 @@ impl App {
                 Some(
                     Hot::SettingsBtn
                     | Hot::CloseBtn
+                    | Hot::EventsBtn
+                    | Hot::StEvSw
+                    | Hot::StChimeSw
+                    | Hot::StChimeFrom
+                    | Hot::StChimeTo
+                    | Hot::StChimeSound(_)
+                    | Hot::StChimeCustom(_)
+                    | Hot::StChimeCustomDel(_)
+                    | Hot::StChimeTest
+                    | Hot::StChimeFile
+                    | Hot::StDefTime
+                    | Hot::StDataDir
+                    | Hot::StSkills
+                    | Hot::StPickMask
+                    | Hot::StPickVal(_)
+                    | Hot::StDelCancel
+                    | Hot::StDelOk
                     | Hot::WxTrigger
                     | Hot::YearBtn
                     | Hot::MonthBtn
@@ -696,7 +2103,7 @@ impl App {
                     | Hot::Cell(_)
                     | Hot::PickerNav(_)
                     | Hot::PickerCell(_)
-                    | Hot::StBack
+                    | Hot::StClose
                     | Hot::StTab(_)
                     | Hot::Opt(_)
                     | Hot::StChip(_)
@@ -998,6 +2405,188 @@ impl App {
         self.ui.hover = None;
     }
 
+    /// 外部工具 / 手动修改 `config.json` 后热加载：文件指纹变化且内容合法时只应用变化的字段；
+    /// 文件暂时写坏（半截 / 语法错误）时保留内存中的配置，下次保存前由 store 备份坏文件。
+    fn check_cfg_external(&mut self) {
+        let sig = store::file_sig(&store::config_path());
+        if sig.is_none() || sig == self.cfg_sig {
+            return;
+        }
+        self.cfg_sig = sig;
+        let Ok(new_cfg) = store::load_merge(&self.cfg) else {
+            return;
+        };
+        self.apply_cfg(new_cfg);
+    }
+
+    /// 外部修改 `notes.json` 后热刷新：调用插件（其内部按文件指纹热加载）并更新记事列表与日历徽标。
+    fn check_notes_external(&mut self) {
+        let sig = store::file_sig(&store::notes_path());
+        if sig.is_none() || sig == self.notes_sig {
+            return;
+        }
+        self.notes_sig = sig;
+        if self.events.is_none() {
+            return;
+        }
+        self.ev_sync_info();
+        self.ev_reload_list();
+        self.ev_refresh_counts(true);
+        self.ev_tip_key = None;
+        self.ui.ev_tip = None;
+        wake_ui();
+    }
+
+    /// 把外部修改后的配置应用到运行态（只处理发生变化的字段）。
+    fn apply_cfg(&mut self, new: store::SavedConfig) {
+        let old = std::mem::replace(&mut self.cfg, new.clone());
+        let mut changed = false;
+
+        // 外观
+        if old.theme != new.theme {
+            theme::apply_pref(&new.theme);
+            self.ui.theme = theme::theme_index(&new.theme);
+            changed = true;
+        }
+
+        // 布局
+        if old.layout != new.layout {
+            self.ui.layout = store::layout_index(&new.layout);
+            let land = self.landscape_for(self.ui.layout);
+            if self.ui.landscape != land {
+                self.ui.landscape = land;
+                self.ui.pointer_leave();
+                self.ui.hover = None;
+            }
+            if let Some(st) = &mut self.ui.settings {
+                st.scroll = 0.0;
+            }
+            changed = true;
+        }
+
+        // 开机自启
+        if old.auto_start != new.auto_start {
+            let on = new.auto_start.unwrap_or(true);
+            self.ui.auto_start = on;
+            if let Some(st) = &mut self.ui.settings {
+                st.auto_start = on;
+            }
+            if std::env::var_os("ZHISHI_DATA").is_none() {
+                store::set_auto_start(on);
+            }
+            changed = true;
+        }
+
+        // 天气位置
+        let city_key = |c: &Option<api::City>| c.as_ref().map(|c| (c.name.clone(), c.lat, c.lon));
+        if old.mode != new.mode || city_key(&old.city) != city_key(&new.city) {
+            if new.is_city() {
+                let c = new.city.clone().unwrap_or_else(api::default_city);
+                self.ui.wx_mode = WxMode::City;
+                self.ui.city_name = c.name.clone();
+                if let Some(st) = &mut self.ui.settings {
+                    st.mode = WxMode::City;
+                    st.city_name = c.name.clone();
+                }
+                if !self.mock_mode {
+                    self.request_wx(c);
+                }
+            } else {
+                self.ui.wx_mode = WxMode::Auto;
+                if let Some(st) = &mut self.ui.settings {
+                    st.mode = WxMode::Auto;
+                }
+                if !self.mock_mode {
+                    self.request_locate();
+                }
+            }
+            changed = true;
+        }
+
+        // 记事插件开关
+        if old.events_enabled != new.events_enabled {
+            self.ev_set_enabled(new.events_enabled);
+            changed = true;
+        }
+
+        // 整点报时 / 全天默认提醒时刻
+        let chime_key = |c: &evui::ChimeCfg| serde_json::to_value(c).ok();
+        if chime_key(&old.chime) != chime_key(&new.chime) || old.default_time != new.default_time {
+            self.ui.chime = new.chime.clone();
+            self.ui.default_time = new
+                .default_time
+                .clone()
+                .unwrap_or_else(|| "09:00".into());
+            self.ev_push_settings();
+            self.ev.set_info(self.ui.ev_count, &self.ui.default_time);
+            self.ev.default_time = self.ui.default_time.clone();
+            if let Some(st) = &mut self.ui.settings {
+                st.chime = self.ui.chime.clone();
+                st.default_time = self.ui.default_time.clone();
+            }
+            self.ev_tip_key = None;
+            changed = true;
+        }
+
+        if changed {
+            wake_ui();
+        }
+    }
+
+    /// 用资源管理器打开数据目录（配置 / 记事数据 / skills 所在位置）。
+    fn open_data_dir(&mut self) {
+        let d = store::dir();
+        let _ = std::fs::create_dir_all(&d);
+        let op = wide16("open");
+        let path = wide16(&d.display().to_string());
+        unsafe {
+            ShellExecuteW(
+                self.hwnd,
+                op.as_ptr(),
+                path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+        }
+    }
+
+    /// 在资源管理器中定位 AI 技能说明（`<程序目录>\skills\zhishi-calendar\SKILL.md`，其次数据目录），
+    /// 缺失时打开数据目录。
+    fn open_skills(&mut self) {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(store::dir);
+        let mut skill = exe_dir
+            .join("skills")
+            .join("zhishi-calendar")
+            .join("SKILL.md");
+        if !skill.is_file() {
+            skill = store::dir()
+                .join("skills")
+                .join("zhishi-calendar")
+                .join("SKILL.md");
+        }
+        if !skill.is_file() {
+            self.open_data_dir();
+            return;
+        }
+        let op = wide16("open");
+        let exe = wide16("explorer.exe");
+        let arg = wide16(&format!("/select,\"{}\"", skill.display()));
+        unsafe {
+            ShellExecuteW(
+                self.hwnd,
+                op.as_ptr(),
+                exe.as_ptr(),
+                arg.as_ptr(),
+                std::ptr::null(),
+                1,
+            );
+        }
+    }
+
     fn flush_acts(&mut self) {
         let acts = self.ui.take_acts();
         for a in acts {
@@ -1021,7 +2610,7 @@ impl App {
                     if let Some(c) = api::quick_city(i) {
                         self.cfg.mode = "city".into();
                         self.cfg.city = Some(c.clone());
-                        store::save(&self.cfg);
+                        self.save_cfg();
                         self.ui.wx_mode = WxMode::City;
                         self.request_wx(c);
                     }
@@ -1035,7 +2624,7 @@ impl App {
                     };
                     self.cfg.mode = "city".into();
                     self.cfg.city = Some(c.clone());
-                    store::save(&self.cfg);
+                    self.save_cfg();
                     self.ui.wx_mode = WxMode::City;
                     self.request_wx(c);
                 }
@@ -1054,20 +2643,22 @@ impl App {
                         );
                     }
                 }
+                Act::OpenDataDir => self.open_data_dir(),
+                Act::OpenSkills => self.open_skills(),
                 Act::SetAutoStart(v) => {
                     self.cfg.auto_start = Some(v);
-                    store::save(&self.cfg);
+                    self.save_cfg();
                     store::set_auto_start(v);
                 }
                 Act::SetTheme(i) => {
                     self.ui.theme = i;
                     self.cfg.theme = theme::theme_pref(i).to_string();
-                    store::save(&self.cfg);
+                    self.save_cfg();
                     theme::apply_pref(&self.cfg.theme);
                 }
                 Act::SetLayout(i) => {
                     self.cfg.layout = store::layout_pref(i).to_string();
-                    store::save(&self.cfg);
+                    self.save_cfg();
                     self.ui.layout = i;
                     // 立即生效：按新布局重算横/竖版并重置设置滚动
                     let land = self.landscape_for(i);
@@ -1087,6 +2678,53 @@ impl App {
                         self.update_started = false;
                         self.request_update_check();
                     }
+                }
+                Act::SetEventsEnabled(v) => self.ev_set_enabled(v),
+                Act::OpenEvents => self.open_events(None, None),
+                Act::ChimeSet => {
+                    self.cfg.chime = self.ui.chime.clone();
+                    self.cfg.default_time = Some(self.ui.default_time.clone());
+                    self.save_cfg();
+                    self.ev_push_settings();
+                    self.ev.set_info(self.ui.ev_count, &self.ui.default_time);
+                    self.ev.default_time = self.ui.default_time.clone();
+                    if let Some(st) = &mut self.ui.settings {
+                        st.chime = self.ui.chime.clone();
+                        st.default_time = self.ui.default_time.clone();
+                    }
+                    self.ev_tip_key = None;
+                    wake_ui();
+                }
+                Act::ChimeTest(sound) => {
+                    if self.ui.sound_playing {
+                        // 播放中再次点击：停止试听，按钮恢复为「试听」
+                        stop_bg_audio();
+                        self.ui.sound_playing = false;
+                        self.ui.sound_until = 0.0;
+                    } else {
+                        let file = if sound == "custom" {
+                            self.ui.chime.file.clone()
+                        } else {
+                            String::new()
+                        };
+                        // 时长封顶 30 分钟，避免异常元数据导致按钮长期停在「停止」
+                        let ms = play_audio(&sound, &file).min(30 * 60 * 1000);
+                        let now = self.now();
+                        self.ui.sound_playing = true;
+                        self.ui.sound_until = now + ms as f64 / 1000.0 + 0.06;
+                    }
+                    wake_ui();
+                }
+                Act::StopAudio => {
+                    if self.ui.sound_playing {
+                        stop_bg_audio();
+                        self.ui.sound_playing = false;
+                        self.ui.sound_until = 0.0;
+                        wake_ui();
+                    }
+                }
+                Act::ChimePickFile => {
+                    self.pending_audio_pick = true;
                 }
             }
         }
@@ -1446,7 +3084,551 @@ fn show_app_menu(app: &Rc<RefCell<App>>, hwnd: *mut c_void) {
     }
 }
 
+/// Windows 原生样式文本为 ANSI 还是 UTF-16 取决于宏；这里菜单用 Unicode 版本（AppendMenuW）。
+/// 日历右键快捷菜单：新建待办/提醒/纪念日/备忘、打开记事窗口、记事插件设置；插件未开启时提供启用入口。
+fn show_ctx_menu(app: &Rc<RefCell<App>>, hwnd: *mut c_void, date: Date) {
+    if CTX_MENU_OPEN.swap(1, Ordering::Relaxed) != 0 {
+        return;
+    }
+    let events_on = {
+        let a = app.borrow();
+        a.ui.events_on && a.events.is_some()
+    };
+    let wd = zhishi_calendar::calendar::WEEK[date.weekday_sun0() as usize];
+    let head = format!("{}月{}日 {}", date.m, date.d, wd);
+    let head = if events_on {
+        head
+    } else {
+        format!("{head} · 记事未开启")
+    };
+    unsafe {
+        let menu = CreatePopupMenu();
+        const MF_GRAYED: u32 = 0x0001;
+        const MF_SEPARATOR: u32 = 0x0800;
+        let w_head = wide16(&head);
+        AppendMenuW(menu, MF_GRAYED, 0, w_head.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        if events_on {
+            for (id, label) in [
+                (101, "新建待办…"),
+                (102, "新建提醒…"),
+                (103, "新建纪念日…"),
+                (104, "新建备忘…"),
+            ] {
+                let w = wide16(label);
+                AppendMenuW(menu, 0, id, w.as_ptr());
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let w1 = wide16("打开记事窗口");
+            AppendMenuW(menu, 0, 110, w1.as_ptr());
+            let w2 = wide16("记事插件设置…");
+            AppendMenuW(menu, 0, 111, w2.as_ptr());
+        } else {
+            let w = wide16("启用记事插件…");
+            AppendMenuW(menu, 0, 120, w.as_ptr());
+        }
+        let mut pt = Point::default();
+        GetCursorPos(&mut pt);
+        // 菜单需要焦点：挂接前台线程输入队列后置前，随即解除（同托盘菜单）
+        let fg = GetForegroundWindow();
+        let my_tid = GetCurrentThreadId();
+        let fg_tid = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
+        let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0;
+        SetForegroundWindow(hwnd);
+        if attached {
+            AttachThreadInput(my_tid, fg_tid, 0);
+        }
+        let cmd = TrackPopupMenu(
+            menu,
+            0x0100 /*TPM_RETURNCMD*/ | 0x0002 /*TPM_RIGHTBUTTON*/,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        CTX_MENU_OPEN.store(0, Ordering::Relaxed);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        if let Ok(mut a) = app.try_borrow_mut() {
+            match cmd {
+                101..=104 => {
+                    let kind = match cmd {
+                        101 => "todo",
+                        102 => "remind",
+                        103 => "anniv",
+                        _ => "memo",
+                    };
+                    a.sync_now();
+                    a.open_events(Some(kind), Some(date));
+                }
+                110 => {
+                    a.sync_now();
+                    a.open_events(None, None);
+                }
+                111 | 120 => a.open_settings_features(),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// 读取输入法组字串 / 上屏结果串（UTF-16 → String）；无内容返回空串。
+fn ime_composition_string(hwnd: *mut c_void, which: u32) -> String {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_null() {
+            return String::new();
+        }
+        let need = ImmGetCompositionStringW(himc, which, std::ptr::null_mut(), 0);
+        let mut out = String::new();
+        if need > 0 {
+            let mut buf = vec![0u16; need as usize / 2 + 1];
+            let got = ImmGetCompositionStringW(himc, which, buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as u32);
+            if got > 0 {
+                out = String::from_utf16_lossy(&buf[..got as usize / 2]);
+            }
+        }
+        ImmReleaseContext(hwnd, himc);
+        out
+    }
+}
+
+/// 当前是否处于输入法组字状态（拼音尚未上屏）。
+fn ime_composing(hwnd: *mut c_void) -> bool {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_null() {
+            return false;
+        }
+        let len = ImmGetCompositionStringW(himc, GCS_COMPSTR, std::ptr::null_mut(), 0);
+        ImmReleaseContext(hwnd, himc);
+        len > 0
+    }
+}
+
+/// 记事独立窗口的消息处理（与主面板共用线程消息循环，按 hwnd 分发到各自 wndproc）。
+/// 输入法组合窗 / 候选窗跟随记事窗口输入框光标（客户区坐标 → 物理像素）
+fn ime_sync(a: &App, hwnd: *mut c_void) {
+    let Some((lx, ly)) = a.ev.ime_point() else { return };
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_null() {
+            return;
+        }
+        let pt = Point {
+            x: (lx * a.ev_scale).round() as i32,
+            y: (ly * a.ev_scale).round() as i32,
+        };
+        let cf = CompositionForm {
+            dw_style: CFS_POINT,
+            pt_current_pos: pt,
+            rc_area: WinRect::default(),
+        };
+        ImmSetCompositionWindow(himc, &cf);
+        for idx in 0..4u32 {
+            let cand = CandidateForm {
+                dw_index: idx,
+                dw_style: CFS_CANDIDATEPOS,
+                pt_current_pos: pt,
+                rc_area: WinRect::default(),
+            };
+            ImmSetCandidateWindow(himc, &cand);
+        }
+        ImmReleaseContext(hwnd, himc);
+    }
+}
+
+const CF_UNICODETEXT: u32 = 13;
+const GMEM_MOVEABLE: u32 = 0x0002;
+
+/// 读取系统剪贴板中的 Unicode 文本（失败或无文本时返回 None）。
+fn clipboard_get_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let mut out = None;
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
+            let h = GetClipboardData(CF_UNICODETEXT);
+            if !h.is_null() {
+                let p = GlobalLock(h) as *const u16;
+                if !p.is_null() {
+                    let mut len = 0usize;
+                    while *p.add(len) != 0 && len < 1_000_000 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(p, len);
+                    out = Some(String::from_utf16_lossy(slice));
+                    GlobalUnlock(h);
+                }
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+/// 把文本写入系统剪贴板（覆盖原内容）。
+fn clipboard_set_text(text: &str) -> bool {
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        let mut ok = false;
+        if !h.is_null() {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+                GlobalUnlock(h);
+                if !SetClipboardData(CF_UNICODETEXT, h).is_null() {
+                    ok = true;
+                } else {
+                    GlobalFree(h);
+                }
+            } else {
+                GlobalFree(h);
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+fn handle_ev_message(
+    app: &Rc<RefCell<App>>,
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> Option<isize> {
+    NEED_PAINT.store(true, Ordering::Relaxed);
+    match msg {
+        WM_CLOSE => {
+            if let Ok(mut a) = app.try_borrow_mut() {
+                a.sync_now();
+                a.ev.trigger_close();
+                a.ev_hide_window();
+            }
+            Some(0)
+        }
+        WM_MOUSEMOVE => {
+            let Ok(mut a) = app.try_borrow_mut() else { return Some(0) };
+            if a.ev_dragging {
+                let mut pt = Point::default();
+                unsafe { GetCursorPos(&mut pt) };
+                let dx = pt.x - a.ev_drag_cursor.0;
+                let dy = pt.y - a.ev_drag_cursor.1;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        a.ev_drag_win.0 + dx,
+                        a.ev_drag_win.1 + dy,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                return Some(0);
+            }
+            if !a.ev_tracking {
+                let mut tme = TrackMouseEventArg {
+                    cb_size: std::mem::size_of::<TrackMouseEventArg>() as u32,
+                    flags: TME_LEAVE,
+                    hwnd_track: hwnd,
+                    hover_time: 0,
+                };
+                unsafe { TrackMouseEvent(&mut tme) };
+                a.ev_tracking = true;
+            }
+            let (px, py) = lp_xy(lparam);
+            let sc = a.ev_scale;
+            a.sync_now();
+            a.ev.pointer_move(px as f32 / sc, py as f32 / sc);
+            a.flush_ev_acts();
+            Some(0)
+        }
+        WM_MOUSELEAVE => {
+            if let Ok(mut a) = app.try_borrow_mut() {
+                a.ev_tracking = false;
+                if !a.ev_dragging {
+                    a.ev.pointer_leave();
+                }
+            }
+            None
+        }
+        WM_LBUTTONDOWN => {
+            let Ok(mut a) = app.try_borrow_mut() else { return Some(0) };
+            let (px, py) = lp_xy(lparam);
+            let sc = a.ev_scale;
+            let (lx, ly) = (px as f32 / sc, py as f32 / sc);
+            a.sync_now();
+            if a.ev.hit(lx, ly) == Some(evui::Hot::Titlebar) && !a.ev_dragging {
+                let mut pt = Point::default();
+                unsafe { GetCursorPos(&mut pt) };
+                let mut rc = WinRect::default();
+                unsafe { GetWindowRect(hwnd, &mut rc) };
+                a.ev_dragging = true;
+                a.ev_drag_cursor = (pt.x, pt.y);
+                a.ev_drag_win = (rc.left, rc.top);
+                a.ev.down = Some(evui::Hot::Titlebar);
+                a.ev.pointer = (lx, ly);
+                a.ev.hover = Some(evui::Hot::Titlebar);
+                unsafe { SetCapture(hwnd) };
+            } else {
+                a.ev.mouse_down(lx, ly);
+                a.flush_ev_acts();
+            }
+            Some(0)
+        }
+        WM_LBUTTONUP => {
+            let Ok(mut a) = app.try_borrow_mut() else { return Some(0) };
+            let (px, py) = lp_xy(lparam);
+            let sc = a.ev_scale;
+            let (lx, ly) = (px as f32 / sc, py as f32 / sc);
+            a.sync_now();
+            let was_drag = a.ev_dragging;
+            a.ev_dragging = false;
+            if was_drag {
+                a.ev.down = None;
+                unsafe { ReleaseCapture() };
+                a.ev.pointer_move(lx, ly);
+            } else {
+                a.ev.mouse_up(lx, ly);
+            }
+            a.flush_ev_acts();
+            Some(0)
+        }
+        WM_MOUSEWHEEL => {
+            let Ok(mut a) = app.try_borrow_mut() else { return Some(0) };
+            a.sync_now();
+            let delta = (((wparam >> 16) & 0xffff) as i16) as f32;
+            if a.ev.wheel(delta) {
+                a.flush_ev_acts();
+            }
+            Some(0)
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xffff) == 1 {
+                let a = app.borrow();
+                let cur = if a.ev_dragging {
+                    unsafe { LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL) }
+                } else {
+                    match a.ev.hover {
+                        Some(evui::Hot::Titlebar) => unsafe { LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL) },
+                        Some(evui::Hot::Field(_)) => unsafe { LoadCursorW(std::ptr::null_mut(), IDC_IBEAM) },
+                        Some(evui::Hot::PickBg) | Some(evui::Hot::None) | None => unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
+                        _ => unsafe { LoadCursorW(std::ptr::null_mut(), IDC_HAND) },
+                    }
+                };
+                unsafe { SetCursor(cur) };
+                NEED_PAINT.store(false, Ordering::Relaxed);
+                return Some(1);
+            }
+            None
+        }
+        WM_KEYDOWN => {
+            let Ok(mut a) = app.try_borrow_mut() else { return Some(0) };
+            a.sync_now();
+            // 输入法组字中：回车选词 / 退格删拼音 / Esc 取消组字都交给输入法，不能触发保存或删字
+            if a.ev.mode == evui::Mode::Edit && ime_composing(hwnd) {
+                NEED_PAINT.store(false, Ordering::Relaxed);
+                return None;
+            }
+            let vk = wparam as u32;
+            let ctrl = unsafe { GetAsyncKeyState(0x11) } as u16 & 0x8000 != 0;
+            let shift = unsafe { GetAsyncKeyState(0x10) } as u16 & 0x8000 != 0;
+            let handled = if ctrl && a.ev.text_focus_active() {
+                match vk {
+                    // Ctrl+A 全选
+                    0x41 => a.ev.select_all(),
+                    // Ctrl+C 复制
+                    0x43 => {
+                        if let Some(t) = a.ev.selected_text() {
+                            clipboard_set_text(&t);
+                        }
+                        true
+                    }
+                    // Ctrl+X 剪切
+                    0x58 => {
+                        if let Some(t) = a.ev.cut_selection() {
+                            clipboard_set_text(&t);
+                        }
+                        true
+                    }
+                    // Ctrl+V 粘贴
+                    0x56 => {
+                        if let Some(t) = clipboard_get_text() {
+                            a.ev.paste_text(&t);
+                        }
+                        true
+                    }
+                    _ => a.ev.key_down_mod(vk, shift, ctrl),
+                }
+            } else {
+                a.ev.key_down_mod(vk, shift, ctrl)
+            };
+            a.flush_ev_acts();
+            if handled {
+                Some(0)
+            } else if vk == 0x1B {
+                a.ev.trigger_close();
+                a.ev_hide_window();
+                Some(0)
+            } else {
+                if a.ev.toast.is_none() {
+                    NEED_PAINT.store(false, Ordering::Relaxed);
+                }
+                None
+            }
+        }
+        WM_IME_STARTCOMPOSITION => {
+            // 仅定位组合窗/候选窗；组字过程由输入法自行绘制，字符未上屏前无需重绘本窗口
+            if let Ok(a) = app.try_borrow() {
+                ime_sync(&a, hwnd);
+            }
+            NEED_PAINT.store(false, Ordering::Relaxed);
+            None
+        }
+        WM_IME_COMPOSITION => {
+            // 上屏结果由我们整段取走并一次插入（只重绘一次）；纯组字更新只同步候选窗位置
+            let mut took = false;
+            if (lparam as u32 & GCS_RESULTSTR) != 0 {
+                let result = ime_composition_string(hwnd, GCS_RESULTSTR);
+                if !result.is_empty() {
+                    if let Ok(mut a) = app.try_borrow_mut() {
+                        a.sync_now();
+                        for ch in result.chars() {
+                            a.ev.char_input(ch);
+                        }
+                        a.flush_ev_acts();
+                        took = true;
+                    }
+                }
+            }
+            if let Ok(a) = app.try_borrow() {
+                ime_sync(&a, hwnd);
+            }
+            if took {
+                Some(0)
+            } else {
+                NEED_PAINT.store(false, Ordering::Relaxed);
+                None
+            }
+        }
+        WM_IME_ENDCOMPOSITION | WM_IME_SETCONTEXT | WM_IME_NOTIFY | WM_IME_CONTROL | WM_IME_COMPOSITIONFULL | WM_IME_SELECT | WM_IME_CHAR | WM_IME_REQUEST | WM_KEYUP | WM_SYSKEYUP => {
+            NEED_PAINT.store(false, Ordering::Relaxed);
+            None
+        }
+        WM_CHAR => {
+            let Ok(mut a) = app.try_borrow_mut() else { return Some(0) };
+            a.sync_now();
+            if let Some(ch) = char::from_u32(wparam as u32) {
+                a.ev.char_input(ch);
+                a.flush_ev_acts();
+            }
+            Some(0)
+        }
+        other => {
+            // 输入法 / TSF 等系统注册消息（0xC000+）不改变自绘内容，跳过重绘
+            if other >= 0xC000 {
+                NEED_PAINT.store(false, Ordering::Relaxed);
+            }
+            None
+        }
+    }
+}
+
+/// 提醒弹窗小窗口的消息处理（仅弹窗按钮交互；无边框、不抢焦点）。
+fn handle_pop_message(
+    app: &Rc<RefCell<App>>,
+    hwnd: *mut c_void,
+    msg: u32,
+    _wparam: usize,
+    lparam: isize,
+) -> Option<isize> {
+    NEED_PAINT.store(true, Ordering::Relaxed);
+    match msg {
+        WM_CLOSE => {
+            if let Ok(mut a) = app.try_borrow_mut() {
+                a.pop_hide();
+            }
+            Some(0)
+        }
+        WM_MOUSELEAVE => {
+            if let Ok(mut a) = app.try_borrow_mut() {
+                a.pop_tracking = false;
+                a.pop.pointer_leave();
+            }
+            None
+        }
+        WM_MOUSEMOVE => {
+            let Ok(mut a) = app.try_borrow_mut() else { return Some(0) };
+            if !a.pop_tracking {
+                let mut tme = TrackMouseEventArg {
+                    cb_size: std::mem::size_of::<TrackMouseEventArg>() as u32,
+                    flags: TME_LEAVE,
+                    hwnd_track: hwnd,
+                    hover_time: 0,
+                };
+                unsafe { TrackMouseEvent(&mut tme) };
+                a.pop_tracking = true;
+            }
+            let (px, py) = lp_xy(lparam);
+            let sc = a.pop_scale.max(0.1);
+            a.sync_now();
+            a.pop.pointer_move(px as f32 / sc, py as f32 / sc);
+            a.flush_pop_acts();
+            Some(0)
+        }
+        WM_LBUTTONDOWN => {
+            let Ok(mut a) = app.try_borrow_mut() else { return Some(0) };
+            let (px, py) = lp_xy(lparam);
+            let sc = a.pop_scale.max(0.1);
+            a.sync_now();
+            a.pop.mouse_down(px as f32 / sc, py as f32 / sc);
+            a.flush_pop_acts();
+            Some(0)
+        }
+        WM_LBUTTONUP => {
+            let Ok(mut a) = app.try_borrow_mut() else { return Some(0) };
+            let (px, py) = lp_xy(lparam);
+            let sc = a.pop_scale.max(0.1);
+            a.sync_now();
+            a.pop.mouse_up(px as f32 / sc, py as f32 / sc);
+            a.flush_pop_acts();
+            Some(0)
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xffff) == 1 {
+                let a = app.borrow();
+                let hand = matches!(
+                    a.pop.hover,
+                    Some(evui::Hot::PopupSnooze) | Some(evui::Hot::PopupAck) | Some(evui::Hot::PopupDone)
+                );
+                let cur = unsafe {
+                    LoadCursorW(
+                        std::ptr::null_mut(),
+                        if hand { IDC_HAND } else { IDC_ARROW },
+                    )
+                };
+                unsafe { SetCursor(cur) };
+                NEED_PAINT.store(false, Ordering::Relaxed);
+                return Some(1);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    NEED_PAINT.store(true, Ordering::Relaxed);
     let show_msg = SHOW_MSG.load(Ordering::Relaxed);
     if show_msg != 0 && msg == show_msg {
         if let Ok(mut a) = app.try_borrow_mut() {
@@ -1493,7 +3675,12 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
             if let Ok(mut a) = app.try_borrow_mut() {
                 if (wparam & 0xffff) != 0 {
                     a.was_active = true;
-                } else if a.visible && a.was_active && !a.dragging {
+                } else if a.visible
+                    && a.was_active
+                    && !a.dragging
+                    && MENU_OPEN.load(Ordering::Relaxed) == 0
+                    && CTX_MENU_OPEN.load(Ordering::Relaxed) == 0
+                {
                     a.hide_panel();
                 }
             }
@@ -1510,6 +3697,18 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
             if lp == 0x0205 {
                 // 右键：弹出菜单（托盘与任务栏时钟共用）
                 show_app_menu(app, hwnd);
+                return Some(0);
+            }
+            if lp == NIN_BALLOONUSERCLICK {
+                // 点系统通知：打开记事窗口（未启用插件则打开主面板）
+                if let Ok(mut a) = app.try_borrow_mut() {
+                    if a.ui.events_on && a.events.is_some() {
+                        a.open_events(None, None);
+                    } else {
+                        a.sync_now();
+                        a.show_panel();
+                    }
+                }
                 return Some(0);
             }
             let Ok(mut a) = app.try_borrow_mut() else { return Some(0) };
@@ -1614,6 +3813,27 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
             a.flush_acts();
             Some(0)
         }
+        WM_RBUTTONUP => {
+            let (px, py) = lp_xy(lparam);
+            let date = {
+                let mut a = app.borrow_mut();
+                let sc = a.scale;
+                let (lx, ly) = (px as f32 / sc, py as f32 / sc);
+                a.sync_now();
+                a.ui.pointer_move(lx, ly);
+                match a.ui.hit(lx, ly) {
+                    Some(Hot::Cell(i)) => a.ui.cells.get(i).map(|c| c.date),
+                    _ => None,
+                }
+            };
+            let Some(d) = date else { return None };
+            {
+                let mut a = app.borrow_mut();
+                a.ui.select_date(d);
+            }
+            show_ctx_menu(app, hwnd, d);
+            Some(0)
+        }
         WM_MOUSEWHEEL => {
             let mut a = app.borrow_mut();
             a.sync_now();
@@ -1630,6 +3850,7 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
                 a.sync_now();
                 let cur = a.cursor();
                 unsafe { SetCursor(cur) };
+                NEED_PAINT.store(false, Ordering::Relaxed);
                 return Some(1);
             }
             None
@@ -1647,6 +3868,7 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
                 a.hide_panel();
                 Some(0)
             } else {
+                NEED_PAINT.store(false, Ordering::Relaxed);
                 None
             }
         }
@@ -1680,10 +3902,16 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
                         }
                     }
                 }
+                // 守卫定时器只检测点击是否落在面板外，本身不改变画面
+                NEED_PAINT.store(false, Ordering::Relaxed);
             }
             None
         }
         WM_APP_TICK | WM_APP_NET => Some(0),
+        WM_KEYUP | WM_SYSKEYUP | WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION | WM_IME_SETCONTEXT | WM_IME_NOTIFY | WM_IME_CONTROL | WM_IME_COMPOSITIONFULL | WM_IME_SELECT | WM_IME_CHAR | WM_IME_REQUEST => {
+            NEED_PAINT.store(false, Ordering::Relaxed);
+            None
+        }
         _ => None,
     }
 }
@@ -1702,13 +3930,15 @@ fn run() -> windows_canvas::Result<()> {
     update::cleanup_stale_files();
     let show_msg = unsafe { RegisterWindowMessageW(wide16("ZhishiCalendarShow").as_ptr()) };
     SHOW_MSG.store(show_msg, Ordering::Relaxed);
-    // 单实例：已有实例则唤醒其显示并退出
-    let mutex_name = wide16("Local\\ZhishiCalendar_SingleInstance");
-    unsafe { SetLastError(0) };
-    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
-    if !mutex.is_null() && unsafe { GetLastError() } == 183 {
-        unsafe { PostMessageW(0xFFFF as *mut c_void, show_msg, 0, 0) };
-        return Ok(());
+    // 单实例：已有实例则唤醒其显示并退出（ZHISHI_DATA 隔离的测试实例允许多开，不打扰真实实例）
+    if std::env::var_os("ZHISHI_DATA").is_none() {
+        let mutex_name = wide16("Local\\ZhishiCalendar_SingleInstance");
+        unsafe { SetLastError(0) };
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+        if !mutex.is_null() && unsafe { GetLastError() } == 183 {
+            unsafe { PostMessageW(0xFFFF as *mut c_void, show_msg, 0, 0) };
+            return Ok(());
+        }
     }
     let sys_scale = dpi_scale(unsafe { GetDpiForSystem() });
     let t0 = Instant::now();
@@ -1717,6 +3947,9 @@ fn run() -> windows_canvas::Result<()> {
     let need_holiday = holiday::init(today.y);
     let mut ui = Ui::new(today, hms);
     let mut cfg = store::load();
+    cfg.chime.normalize();
+    ui.chime = cfg.chime.clone();
+    ui.default_time = cfg.default_time.clone().unwrap_or_else(|| "09:00".into());
     // 布局：自动=屏幕可用高度不足时使用左右布局；竖版 / 左右 按用户偏好
     ui.layout = store::layout_index(&cfg.layout);
     ui.landscape = match ui.layout {
@@ -1768,6 +4001,9 @@ fn run() -> windows_canvas::Result<()> {
         panel_w: W as f32,
         panel_h: H as f32,
         cfg,
+        last_cfg_check: None,
+        cfg_sig: store::file_sig(&store::config_path()),
+        notes_sig: store::file_sig(&store::notes_path()),
         city: api::default_city(),
         mock_mode,
         tx,
@@ -1788,6 +4024,35 @@ fn run() -> windows_canvas::Result<()> {
         clock_hook: 0,
         last_clock_check: -100.0,
         last_theme_check: None,
+        events: None,
+        ev_range: None,
+        ev: {
+            let mut e = EvUi::new();
+            e.today = today;
+            e.hms = hms;
+            e
+        },
+        ev_hwnd: std::ptr::null_mut(),
+        ev_dragging: false,
+        ev_drag_cursor: (0, 0),
+        ev_drag_win: (0, 0),
+        ev_tracking: false,
+        ev_positioned: false,
+        ev_topmost: false,
+        pop: {
+            let mut e = EvUi::new();
+            e.today = today;
+            e.hms = hms;
+            e
+        },
+        pop_hwnd: std::ptr::null_mut(),
+        pop_showing: false,
+        pop_tracking: false,
+        pop_scale: sys_scale,
+        ev_scale: sys_scale,
+        last_tick_min: None,
+        pending_audio_pick: false,
+        ev_tip_key: None,
         quitting: false,
         update_zip: None,
         update_started: false,
@@ -1801,6 +4066,53 @@ fn run() -> windows_canvas::Result<()> {
         .visible(false)
         .on_message(move |hwnd, msg, wparam, lparam| handle_message(&app_msg, hwnd, msg, wparam, lparam))
         .create()?;
+
+    // 记事独立窗口：无边框工具窗，初始隐藏；与主窗口共用同一线程消息循环
+    let app_ev_msg = app.clone();
+    let ev_window = Window::new("知时日历 · 记事")
+        .client_size(
+            dpi_pixels(evui::WIN_W.round() as i32, sys_scale),
+            (evui::WIN_H * sys_scale).round() as i32,
+        )
+        .style(WS_POPUP)
+        .ex_style(WS_EX_TOOLWINDOW)
+        .visible(false)
+        .quit_on_close(false)
+        .on_message(move |hwnd, msg, wparam, lparam| {
+            handle_ev_message(&app_ev_msg, hwnd, msg, wparam, lparam)
+        })
+        .create()?;
+    let ev_hwnd = ev_window.hwnd() as usize;
+    unsafe {
+        let pref: u32 = 2;
+        DwmSetWindowAttribute(ev_hwnd as *mut c_void, 33, &pref as *const u32 as *const c_void, 4);
+        let none: u32 = 0xFFFF_FFFE;
+        DwmSetWindowAttribute(ev_hwnd as *mut c_void, 34, &none as *const u32 as *const c_void, 4);
+    }
+
+    // 到点提醒独立小窗口：无边框、不抢焦点、置顶；仅在提醒时显示
+    let app_pop_msg = app.clone();
+    let pop_window = Window::new("知时日历 · 提醒")
+        .client_size(
+            dpi_pixels(evui::POPUP_W.round() as i32, sys_scale).max(1),
+            (186.0 * sys_scale).round().max(1.0) as i32,
+        )
+        .style(WS_POPUP)
+        .ex_style(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE)
+        .visible(false)
+        .quit_on_close(false)
+        .on_message(move |hwnd, msg, wparam, lparam| {
+            handle_pop_message(&app_pop_msg, hwnd, msg, wparam, lparam)
+        })
+        .create()?;
+    let pop_hwnd = pop_window.hwnd() as usize;
+    unsafe {
+        // 提醒弹窗保持直角：DWMWA_WINDOW_CORNER_PREFERENCE=33, DWMWCP_DONOTROUND=1（Win11 22H2+ 生效）
+        let pref: u32 = 1;
+        DwmSetWindowAttribute(pop_hwnd as *mut c_void, 33, &pref as *const u32 as *const c_void, 4);
+        let none: u32 = 0xFFFF_FFFE;
+        DwmSetWindowAttribute(pop_hwnd as *mut c_void, 34, &none as *const u32 as *const c_void, 4);
+    }
 
     let hwnd = window.hwnd() as usize;
     unsafe {
@@ -1831,8 +4143,28 @@ fn run() -> windows_canvas::Result<()> {
     {
         let mut a = app.borrow_mut();
         a.hwnd = hwnd as *mut c_void;
+        a.ev_hwnd = ev_hwnd as *mut c_void;
+        a.pop_hwnd = pop_hwnd as *mut c_void;
         a.cur_dpi = cur_dpi;
         a.scale = scale;
+        a.ev_scale = scale;
+        // 「记事」插件：仅当用户在设置中启用过才加载 DLL；加载失败自动回退为关闭
+        if a.cfg.events_enabled {
+            match plugins::Events::load() {
+                Some(ev) => {
+                    a.ui.ev_mem = plugins::mem_label(ev.dll_bytes);
+                    a.events = Some(ev);
+                    a.ui.events_on = true;
+                    a.ev_sync_info();
+                    a.ev_push_settings();
+                }
+                None => {
+                    a.cfg.events_enabled = false;
+                    a.save_cfg();
+                }
+            }
+        }
+        a.ev_refresh_counts(true);
         if !a.mock_mode {
             if a.cfg.is_city() {
                 let c = a.cfg.city.clone().unwrap_or_else(api::default_city);
@@ -1881,12 +4213,24 @@ fn run() -> windows_canvas::Result<()> {
     }
     let mut chain = device.create_swap_chain_for_window(&window, want_w as u32, want_h as u32)?;
     chain.set_dpi(96.0 * scale, 96.0 * scale);
+    let ev_px_w = dpi_pixels(evui::WIN_W.round() as i32, scale) as u32;
+    let ev_px_h = (evui::WIN_H * scale).round() as u32;
+    let mut ev_chain = device.create_swap_chain_for_window(&ev_window, ev_px_w, ev_px_h)?;
+    ev_chain.set_dpi(96.0 * scale, 96.0 * scale);
+    let pop_px_w = dpi_pixels(evui::POPUP_W.round() as i32, scale).max(1) as u32;
+    let pop_px_h = (186.0 * scale).round().max(1.0) as u32;
+    let mut pop_chain = device.create_swap_chain_for_window(&pop_window, pop_px_w, pop_px_h)?;
+    pop_chain.set_dpi(96.0 * scale, 96.0 * scale);
     {
         let mut a = app.borrow_mut();
         a.panel_h = init_h;
         // 常驻托盘：默认不显示面板，点击任务栏时钟/托盘图标时才弹出（调试可用 ZHISHI_SHOW=1）
         if std::env::var("ZHISHI_SHOW").is_ok() {
             a.show_panel();
+        }
+        // 调试/验收：启动即打开记事窗口（ZHISHI_OPEN_EVENTS=1）
+        if std::env::var("ZHISHI_OPEN_EVENTS").is_ok() {
+            a.open_events(None, None);
         }
     }
 
@@ -1917,7 +4261,33 @@ fn run() -> windows_canvas::Result<()> {
 
     let app_draw = app.clone();
     let mut caches_released = false;
+    let mut ev_dpi_last: u32 = 0;
     run_with(move || {
+        // 本帧是否真正重绘（跳过输入法/TSF 无关消息与线程消息，避免 Present 等垂直同步阻塞消息循环）
+        let mut need_paint = NEED_PAINT.swap(false, Ordering::Relaxed);
+        // 记事窗口 DPI：跟随所在显示器缩放调整窗口与交换链
+        let ev_dpi = unsafe { GetDpiForWindow(ev_hwnd as *mut c_void) };
+        if ev_dpi != 0 && ev_dpi != ev_dpi_last {
+            let es = dpi_scale(ev_dpi);
+            app_draw.borrow_mut().ev_scale = es;
+            let ew = dpi_pixels(evui::WIN_W.round() as i32, es);
+            let eh = (evui::WIN_H * es).round() as i32;
+            unsafe {
+                SetWindowPos(
+                    ev_hwnd as *mut c_void,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    ew,
+                    eh,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if ev_chain.resize(ew as u32, eh as u32).is_ok() {
+                ev_chain.set_dpi(96.0 * es, 96.0 * es);
+                ev_dpi_last = ev_dpi;
+            }
+        }
         // DPI 变化处理
         let dpi = unsafe { GetDpiForWindow(hwnd as *mut c_void) };
         if dpi != 0 && dpi != cur_dpi {
@@ -1954,12 +4324,20 @@ fn run() -> windows_canvas::Result<()> {
                 a.ui.hover = None;
             }
         }
-        // 尺寸自适应：宽度随布局变化、高度随内容增长；以右下角为锚点（弹窗从任务栏右下角弹出）
-        let (need_w, need_h) = {
+        // 尺寸自适应：宽度随布局变化、高度随内容增长；以右下角为锚点（仅在主面板可见时计算，隐藏时不测量）
+        let need_size = if app_draw.borrow().visible {
             let a = app_draw.borrow();
-            (a.ui.panel_w(), zhishi_calendar::ui::panel_height(&painter, &a.ui))
+            let w = a.ui.panel_w();
+            let h = zhishi_calendar::ui::panel_height(&painter, &a.ui);
+            if (w - a.panel_w).abs() > 0.01 || (h - a.panel_h).abs() > 0.01 {
+                Some((w, h))
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        if (need_w - app_draw.borrow().panel_w).abs() > 0.01 || (need_h - app_draw.borrow().panel_h).abs() > 0.01 {
+        if let Some((need_w, need_h)) = need_size {
             let mut a = app_draw.borrow_mut();
             let px_w = dpi_pixels(need_w.round() as i32, a.scale);
             let px_h = (need_h * a.scale).round() as i32;
@@ -1986,7 +4364,9 @@ fn run() -> windows_canvas::Result<()> {
         {
             let hidden = {
                 let a = app_draw.borrow();
-                !a.visible && a.last_hide.is_some_and(|t| t.elapsed().as_secs_f32() >= 20.0)
+                !a.visible
+                    && !a.ev.opened
+                    && a.last_hide.is_some_and(|t| t.elapsed().as_secs_f32() >= 20.0)
             };
             if !hidden {
                 caches_released = false;
@@ -2014,7 +4394,48 @@ fn run() -> windows_canvas::Result<()> {
                 a.ui.rebuild();
             }
             a.ui.step(now);
+            if a.visible && a.ui.animating(now) {
+                need_paint = true;
+            }
+            if date_changed {
+                need_paint = true;
+            }
+            // 试听自然播放结束：复位按钮并关闭 MCI 设备
+            if a.ui.sound_playing && now >= a.ui.sound_until {
+                a.ui.sound_playing = false;
+                mci_close();
+                need_paint = true;
+            }
+            // 记事窗口是否前台激活：非前台时暂停光标闪烁动画（由宿主按帧同步）
+            a.ev.active = unsafe { GetForegroundWindow() == ev_hwnd as *mut c_void };
+            a.ev.set_today(today);
+            a.ev.hms = hms;
+            a.ev.now = now;
+            a.pop.set_today(today);
+            a.pop.hms = hms;
+            a.pop.now = now;
             a.flush_acts();
+            a.flush_ev_acts();
+            a.flush_pop_acts();
+            a.ev_refresh_counts(false);
+            a.ev_sync_tip();
+            a.ev_tick();
+            // 外部修改 config.json 后热加载（最多每秒检查一次文件指纹）
+            if a.last_cfg_check.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+                a.last_cfg_check = Some(Instant::now());
+                a.check_cfg_external();
+                a.check_notes_external();
+            }
+            // 到点弹窗已关闭：窗口若仍开着，退出临时置顶
+            if a.ev_topmost && a.ev.popup.is_none() {
+                a.ev_topmost = false;
+                let h = a.ev_hwnd;
+                if !h.is_null() && a.ev.opened {
+                    unsafe {
+                        SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            }
             if now - a.last_clock_check >= 3.0 {
                 a.ensure_clock(now);
             }
@@ -2024,6 +4445,7 @@ fn run() -> windows_canvas::Result<()> {
                 let dark = store::system_dark_theme();
                 if dark != theme::is_dark() {
                     theme::set_dark(dark);
+                    need_paint = true;
                 }
             }
             // 每 30 分钟自动刷新一次天气
@@ -2036,17 +4458,112 @@ fn run() -> windows_canvas::Result<()> {
             }
         }
 
-        {
+        // 自定义提示音：选择文件需要模态消息循环，放在 App 借用释放后执行
+        if app_draw.borrow().pending_audio_pick {
+            app_draw.borrow_mut().pending_audio_pick = false;
+            let owner = app_draw.borrow().hwnd;
+            if let Some(path) = pick_audio_dialog(owner) {
+                let mut a = app_draw.borrow_mut();
+                a.ui.chime.add_file(&path);
+                a.cfg.chime = a.ui.chime.clone();
+                a.save_cfg();
+                a.ev_push_settings();
+                let chime_now = a.ui.chime.clone();
+                if let Some(st) = &mut a.ui.settings {
+                    st.chime = chime_now;
+                }
+                wake_ui();
+            }
+        }
+
+        // 主面板隐藏、或被记事/提醒窗口盖住（非前台）时跳过绘制：
+        // Present 会等待垂直同步，多余的一帧会显著拖慢记事窗口的输入响应。
+        let main_draw = {
+            let a = app_draw.borrow();
+            a.visible && {
+                let fg = unsafe { GetForegroundWindow() };
+                !((a.ev.opened && fg == a.ev_hwnd) || fg == a.pop_hwnd)
+            }
+        };
+        if main_draw && need_paint {
             let a = app_draw.borrow();
             let s = chain.begin_draw()?;
             zhishi_calendar::ui::draw(&painter, &s, &a.ui);
             drop(s);
             let _ = chain.present()?;
         }
+        // 记事独立窗口：仅当打开且本帧内容确有变化时绘制（关闭后不占用 GPU 绘制）
+        if app_draw.borrow().ev.opened && need_paint {
+            let mut a = app_draw.borrow_mut();
+            let s = ev_chain.begin_draw()?;
+            a.ev.draw(&painter, &s);
+            drop(s);
+            let _ = ev_chain.present()?;
+        }
 
-        // 动画期间以 ~60fps 定时重绘，静止时停表（依赖秒级时钟线程唤醒）
-        let anim = app_draw.borrow().ui.animating(now);
-        app_draw.borrow_mut().set_timer(if anim { 15 } else { 0 });
+        // 到点提醒独立弹窗：按内容尺寸与 DPI 调整窗口（工作区居中），仅在显示时绘制
+        {
+            let pop_info = {
+                let mut a = app_draw.borrow_mut();
+                if a.pop_showing && a.pop.popup.is_some() {
+                    let d = unsafe { GetDpiForWindow(pop_hwnd as *mut c_void) };
+                    if d != 0 {
+                        let ds = dpi_scale(d);
+                        if (ds - a.pop_scale).abs() > 0.001 {
+                            a.pop_scale = ds;
+                        }
+                    }
+                    let sc = a.pop_scale;
+                    a.pop
+                        .popup
+                        .as_ref()
+                        .map(|p| (sc, evui::EvUi::popup_card_size(p)))
+                } else {
+                    None
+                }
+            };
+            if let Some((sc, (wl, hl))) = pop_info {
+                let pw = (wl * sc).round().max(1.0) as i32;
+                let ph = (hl * sc).round().max(1.0) as i32;
+                if pop_chain.width() != pw as u32 || pop_chain.height() != ph as u32 {
+                    let mut rc = WinRect::default();
+                    unsafe {
+                        SystemParametersInfoW(0x0030 /*SPI_GETWORKAREA*/, 0, &mut rc as *mut WinRect as *mut c_void, 0);
+                    }
+                    let (x, y) = popup_origin(&rc, pw, ph);
+                    unsafe {
+                        SetWindowPos(pop_hwnd as *mut c_void, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE);
+                    }
+                    if pop_chain.resize(pw as u32, ph as u32).is_ok() {
+                        pop_chain.set_dpi(96.0 * sc, 96.0 * sc);
+                    }
+                }
+                let mut a = app_draw.borrow_mut();
+                if a.pop_showing && a.pop.popup.is_some() {
+                    let s = pop_chain.begin_draw()?;
+                    a.pop.draw_popup_window(&painter, &s);
+                    drop(s);
+                    let _ = pop_chain.present();
+                }
+            }
+        }
+
+        // 动画期间以 ~60fps 重绘；记事窗口仅在下一次光标闪烁/提示消隐时刻刷新；静止时停表
+        let delay = {
+            let a = app_draw.borrow();
+            if a.visible && a.ui.animating(now) {
+                15
+            } else if a.visible && a.ui.sound_playing {
+                // 试听中：在结束时刻精确唤醒，其余时间最多每 0.5s 刷新一次
+                let rem = ((a.ui.sound_until - now) * 1000.0).ceil().max(16.0) as u32;
+                rem.min(500)
+            } else if a.ev.opened {
+                a.ev.anim_delay_ms()
+            } else {
+                0
+            }
+        };
+        app_draw.borrow_mut().set_timer(delay);
         Ok(false)
     })?;
     Ok(())
