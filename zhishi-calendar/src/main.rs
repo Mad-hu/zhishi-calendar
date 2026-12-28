@@ -3738,11 +3738,6 @@ fn maybe_dump_state(a: &App) {
 
 fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
     NEED_PAINT.store(true, Ordering::Relaxed);
-    if msg == WM_LBUTTONUP || msg == WM_APP_TICK || msg == WM_KEYUP {
-        if let Ok(a) = app.try_borrow() {
-            maybe_dump_state(&a);
-        }
-    }
     let reload_msg = RELOAD_MSG.load(Ordering::Relaxed);
     if reload_msg != 0 && msg == reload_msg {
         if let Ok(mut a) = app.try_borrow_mut() {
@@ -4623,7 +4618,6 @@ fn run() -> windows_canvas::Result<()> {
             zhishi_calendar::ui::draw(&painter, &s, &a.ui);
             drop(s);
             let _ = chain.present()?;
-            maybe_dump_state(&a);
         }
         // 记事独立窗口：仅当打开且本帧内容确有变化时绘制（关闭后不占用 GPU 绘制）
         if app_draw.borrow().ev.opened && need_paint {
@@ -4632,6 +4626,13 @@ fn run() -> windows_canvas::Result<()> {
             a.ev.draw(&painter, &s);
             drop(s);
             let _ = ev_chain.present()?;
+        }
+        // 测试状态快照只在帧末统一导出：保证 settings_open、徽标与 hots 均来自本帧重绘后的同一状态，
+        // 避免在 handle_message 入口先导出「新开关状态 + 旧热区列表」的不一致中间帧。
+        if need_paint {
+            if let Ok(a) = app_draw.try_borrow() {
+                maybe_dump_state(&a);
+            }
         }
 
         // 到点提醒独立弹窗：按内容尺寸与 DPI 调整窗口（工作区居中），仅在显示时绘制

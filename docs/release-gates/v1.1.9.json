@@ -2,32 +2,33 @@
   "schema_version": 1,
   "tag": "v1.1.9",
   "version": "1.1.9",
-  "created_at": "2026-12-28T12:58:34+00:00",
-  "code_digest": "4121ece4bbb2dee8367bb5100023d4ca4d99c1b150ef3f8af11bd8158a3552d1",
+  "created_at": "2026-12-28T13:04:03+00:00",
+  "code_digest": "43df8350b1205072fdbec7bfaf6eeba4896b9f5aa16141b56f2a33a4b7f89c33",
   "digest_file_count": 54,
   "review": {
     "status": "passed",
     "reviewer": "AI Agent (Code Review)",
-    "summary": "复审发现并修复 E2E SendInput 分支 ctypes 数组构造语法错误（本地沙盒拦截 SendInput 仅测 window_messages 分支，CI 交互桌面覆盖 SendInput 时触发）；为 SendInput 增加返回值与 GetLastError 检查、支持 ZHISHI_E2E_INPUT 显式指定输入模式、记事输入前显式点击标题输入框热区确保系统键盘焦点。首轮远端 CI 与 Release 门禁均按预期在 E2E 失败时拦截发布（未产生 GitHub Release）。本地重跑 16/16 全过。",
+    "summary": "二轮复审修复测试观测快照一致性问题：移除 handle_message 入口早于绘制的快照导出，改为帧末步进与主面板/记事窗口重绘后统一导出，消除 settings_open 与 hots 跨帧不一致；E2E click_hot 增加热区出现轮询。上轮远端真实 SendInput 已通过前 12 项（含记事窗口真实鼠标键盘中英文输入、托盘真实增删、双通道信号重载），本轮本地 E2E 16/16、54 状态离屏冒烟、26 项单测全部通过。",
     "findings_fixed": [
       "多实例下 AutoReset 命名事件只唤醒一个且常驻监听线程句柄不释放 -> 重构为 RegisterWindowMessage 广播 ZhishiCalendarReload，移除监听线程与句柄",
       "报时试听过程中关闭报时开关或外部重载关闭报时未停止声音 -> Act::ChimeSet 与 apply_cfg 统一 stop_bg_audio 并复位 sound_playing",
       "全新便携包首次启动误将 %APPDATA% 中其它旧版数据复制进自身 data 目录 -> 收紧迁移门控（仅老便携同级 data.json / 安装版 unins*.exe / 显式环境变量触发）并补单测",
       "托盘图标重复添加 NIM_ADD 无兜底与手动重载重复 set_tray_icon_visible -> NIM_MODIFY 回退并去除冗余同步",
       "SKILL/README/release_notes 中残留的 1 秒热加载描述与命名事件命令同步更正",
-      "远端 CI 真实桌面会话暴露 E2E SendInput 分支 ctypes 数组重复括号调用 TypeError（本地沙盒只覆盖 window_messages 分支）-> 修复 (_INPUT*1)(...) 构造并校验 SendInput 返回值，支持 ZHISHI_E2E_INPUT 指定输入模式，记事输入前显式点击标题输入框热区确保键盘焦点，且未过门禁时正确拦截了远端 Release 发布"
+      "远端 CI 真实桌面会话暴露 E2E SendInput 分支 ctypes 数组重复括号调用 TypeError（本地沙盒只覆盖 window_messages 分支）-> 修复 (_INPUT*1)(...) 构造并校验 SendInput 返回值，支持 ZHISHI_E2E_INPUT 指定输入模式，记事输入前显式点击标题输入框热区确保键盘焦点",
+      "远端真实 SendInput 回归至第 13 项发现 ZHISHI_STATE_DUMP 在 handle_message 入口先于绘制导出快照，出现 settings_open=true 但 hots 仍是主面板旧热区的跨帧不一致 -> 改为仅在帧末（本帧步进与主面板/记事窗口重绘完成后）统一导出快照，同时 click_hot 增加热区出现短轮询"
     ],
-    "reviewed_at": "2026-12-28T12:58:34+00:00"
+    "reviewed_at": "2026-12-28T13:04:03+00:00"
   },
   "e2e": {
     "status": "passed",
     "passed": 16,
     "failed": 0,
     "skipped": 0,
-    "duration_sec": 28.75,
+    "duration_sec": 28.03,
     "input_mode": "window_messages",
-    "report_sha256": "a1945ba1a9e21fe0c2f7235e4b5df452436fb49ebddd30f20d87fe0338d710bd",
-    "finished_at": "2026-12-28T20:58:17",
+    "report_sha256": "a8e6f26f782cd6d63c2854dba1abae3cd7a562c3f3aa27a6d1f8df94b95321bb",
+    "finished_at": "2026-12-28T21:03:49",
     "cases": [
       "cold_start",
       "show_panel",

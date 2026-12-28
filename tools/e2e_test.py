@@ -395,12 +395,19 @@ class CalendarInstance:
     def click_hot(self, name: str, scope: str = "main", rel: tuple[float, float] | None = None) -> None:
         """真实鼠标点击指定热区；设置页中若按钮在可视裁剪区外先滚轮滚动至可见。"""
         if scope == "main":
+            # 热区随帧末重绘生成，先等待目标热区在最新快照中出现再点击
+            try:
+                s = self.wait_until(lambda st: self.find_hot(name, st) is not None, timeout=4.0, desc=f"热区 {name} 出现")
+            except AssertionError:
+                s_now = self.snapshot()
+                raise AssertionError(f"[{self.label}] 未找到热区 {name}，当前 hots={[x['name'] for x in s_now.get('hots', [])][:40]}")
             # 若需要滚动设置页，先尝试滚到可视位置
             for _ in range(24):
                 s = self.snapshot()
                 h = self.find_hot(name, s)
                 if not h:
-                    raise AssertionError(f"[{self.label}] 未找到热区 {name}，当前 hots={[x['name'] for x in s.get('hots', [])][:40]}")
+                    s = self.wait_until(lambda st: self.find_hot(name, st) is not None, timeout=4.0, desc=f"滚动后热区 {name} 仍在")
+                    h = self.find_hot(name, s)
                 if not s.get("settings_open"):
                     break
                 pw = s.get("panel_w") or 372.0
