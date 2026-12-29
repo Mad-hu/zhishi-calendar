@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "tag": "v1.2.0",
+  "version": "1.2.0",
+  "created_at": "2026-12-29T04:15:45+00:00",
+  "code_digest": "52540ada9dc5ce480a7c46c693f372039cd74bdf9b72e6fff100c92fbe295a52",
+  "digest_file_count": 55,
+  "review": {
+    "status": "passed",
+    "reviewer": "AI Agent (Code Review)",
+    "summary": "审查 v1.1.9..v1.2.0 全部改动：新品牌 G3 矢量标识与关于页 1:1 绘制、5 预设皮肤+自定义图片皮肤与 5 档浓度、标题栏快捷皮肤按钮直达皮肤页、DirectComposition 多窗口共享透明圆角与四角鼠标穿透、文件对话框防收起与 .part 清理修复、WIC COM 初始化与退出缓存清理、zhishi_notes.py skin/skin_level 校验与 SKILL.md 同步、README/README.en/CHANGELOG/release_notes 与版本 1.2.0 一致。核对皮肤白名单与 theme 预设 id 一致，Cargo.lock 与 --locked 构建一致，无后台轮询与隐私网络请求新增。",
+    "findings_fixed": [
+      "Win10 19045 不支持 DWM 圆角裁切导致圆角描边四角露出方角尖刺：改为 DirectComposition（DesktopWindowTarget）逐像素预乘 alpha 透明圆角，DWM 设 DONOTROUND 与 BORDER_COLOR=none，主面板/记事窗/提醒弹窗圆角外 alpha=0 真透明，Win10/11 表现一致。",
+      "系统文件选择框被主面板失焦或外部点击自动收起吞掉：新增 FILE_DIALOG_OPEN 计数与 RAII FileDialogScope，同时守卫 WM_ACTIVATE 与 60ms 定时器外部点击收起（can_auto_hide_panel），关闭后按需恢复属主前台，自定义音频对话框同步保护。",
+      "apply_skin_image 旧副本前缀清理误删 custom_bg.part 临时文件导致 rename 找不到文件：改为白名单图片扩展名 is_old_skin_copy 并加单元测试，失败原因写入 ui.skin_err 在皮肤页红字可见。",
+      "WIC 解码线程未初始化 COM（0x800401F0）与退出时 TLS 位图在 COM 卸载后析构导致退出码 0xC000000D：加载前 ensure_thread_com，消息循环结束与 main 返回前调用 clear_skin_bitmap_cache。",
+      "记事窗口与提醒弹窗未圆角且不显示自定义皮肤：抽取共享 CompositionShared（单 DispatcherQueue/Compositor/GraphicsDevice）与通用 CompositionHost，记事背景统一走 draw_panel_backdrop（多尺寸位图缓存避免互相顶掉），四角补 WM_NCHITTEST 穿透与 alpha 像素单测。",
+      "标题栏快捷皮肤入口位置与布局核对：SkinBtn 固定紧邻齿轮左侧（32x28 热区无重叠）、标题栏拖动热区宽度同步避让、手型光标覆盖，E2E 断言位置与点击直达皮肤页通过。"
+    ],
+    "reviewed_at": "2026-12-29T04:15:45+00:00"
+  },
+  "e2e": {
+    "status": "passed",
+    "passed": 17,
+    "failed": 0,
+    "skipped": 0,
+    "duration_sec": 39.35,
+    "input_mode": "window_messages",
+    "report_sha256": "68ac2cde73ddeba235a62fe931f8dd189d9163fb2d948a9ece4a49ebea19c4d9",
+    "finished_at": "2026-12-29T12:15:32",
+    "cases": [
+      "cold_start",
+      "show_panel",
+      "open_settings_mouse",
+      "tray_toggle",
+      "features_tab",
+      "enable_events",
+      "ai_add_auto_reload",
+      "no_background_polling",
+      "manual_reload_notes_only",
+      "manual_reload_cfg_only",
+      "signal_channels",
+      "notes_window_typing",
+      "chime_preview_stop_on_disable",
+      "landscape_features",
+      "restart_applies_config",
+      "single_instance_wakeup",
+      "skin_switch_custom"
+    ]
+  }
+}

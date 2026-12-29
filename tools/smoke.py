@@ -81,7 +81,34 @@ CASES = [
     ("evlunar", None, "记事窗口（农历日期下拉）", {"ZHISHI_EVENTS": "1"}),
     ("evnew", None, "记事窗口（新建表单，深色）", {"ZHISHI_EVENTS": "1", "ZHISHI_THEME": "dark"}),
     ("evpopup", None, "记事窗口（提醒弹窗，深色）", {"ZHISHI_EVENTS": "1", "ZHISHI_THEME": "dark"}),
+    ("skin_tab", None, "皮肤设置页（默认经典）", {}),
+    ("skin_tab", None, "皮肤设置页（朱砂红选中）", {"ZHISHI_SKIN": "vermilion"}),
+    ("skin_tab", None, "皮肤设置页（左右布局青瓷）", {"ZHISHI_SKIN": "celadon", "ZHISHI_LAYOUT": "landscape"}),
+    ("ok", None, "主面板（墨蓝皮肤·深色）", {"ZHISHI_SKIN": "ink", "ZHISHI_THEME": "dark"}),
+    ("ok", None, "主面板（暮紫皮肤·浅色）", {"ZHISHI_SKIN": "lavender", "ZHISHI_THEME": "light"}),
+    ("skin_tab", None, "皮肤设置页（自定义图片皮肤）", {"ZHISHI_SKIN": "custom", "ZHISHI_SKIN_FILE": "auto_sample"}),
+    ("ok", None, "主面板（自定义图片皮肤·深色）", {"ZHISHI_SKIN": "custom", "ZHISHI_SKIN_FILE": "auto_sample", "ZHISHI_THEME": "dark"}),
 ]
+
+
+def write_skin_sample_bmp(path: Path, w: int = 240, h: int = 180) -> None:
+    """生成一张有效的 24-bit BMP 测试图片，供自定义图片皮肤冒烟测试解码。"""
+    row_bytes = (w * 3 + 3) & ~3
+    pixel_data = bytearray()
+    for y in range(h - 1, -1, -1):
+        row = bytearray()
+        for x in range(w):
+            b = int(120 + 100 * (y / h))
+            g = int(140 + 80 * (x / w))
+            r = int(220 - 100 * (y / h))
+            row += bytes((b, g, r))
+        row += b"\x00" * (row_bytes - len(row))
+        pixel_data += row
+    header_size = 54
+    file_size = header_size + len(pixel_data)
+    hdr = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, header_size)
+    info = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(pixel_data), 2835, 2835, 0, 0)
+    path.write_bytes(hdr + info + pixel_data)
 
 # 记事样例数据（与 HTML 原型 / 插件 notes.json 同结构，围绕 ZHISHI_NOW=2026-12-25）
 EVENTS_SAMPLE = {
@@ -122,6 +149,8 @@ def main() -> None:
         tmp_dir = Path(tmp)
         data_dir = tmp_dir / "data"
         data_dir.mkdir(parents=True, exist_ok=True)
+        sample_bmp = tmp_dir / "skin_sample.bmp"
+        write_skin_sample_bmp(sample_bmp)
         (data_dir / "notes.json").write_text(json.dumps(EVENTS_SAMPLE, ensure_ascii=False), encoding="utf-8")
         events_dll = ROOT / "zhishi-events" / "target" / "release" / "zhishi_events.dll"
         failures = []
@@ -144,6 +173,8 @@ def main() -> None:
             else:
                 env.pop("ZHISHI_UPDATE", None)
             env.update(extra)
+            if env.get("ZHISHI_SKIN_FILE") == "auto_sample":
+                env["ZHISHI_SKIN_FILE"] = str(sample_bmp)
             r = subprocess.run([str(exe)], env=env, cwd=str(exe.parent), timeout=90)
             if r.returncode != 0 or not out.is_file():
                 failures.append(f"{desc}: 退出码 {r.returncode}，未生成截图")

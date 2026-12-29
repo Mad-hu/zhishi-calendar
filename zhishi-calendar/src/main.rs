@@ -59,6 +59,26 @@ static LL_RIGHT: AtomicU32 = AtomicU32::new(0);
 static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 /// 右键菜单正打开（TrackPopupMenu 嵌套消息循环期间）：低级鼠标钩子一律放行，避免吞掉菜单内点击
 static MENU_OPEN: AtomicU32 = AtomicU32::new(0);
+/// 系统模态文件对话框打开中计数：>0 时主面板不因失焦/外部鼠标点击而自动收起
+static FILE_DIALOG_OPEN: AtomicU32 = AtomicU32::new(0);
+
+struct FileDialogScope;
+impl FileDialogScope {
+    fn enter() -> Self {
+        FILE_DIALOG_OPEN.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for FileDialogScope {
+    fn drop(&mut self) {
+        FILE_DIALOG_OPEN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 主面板自动收起判定（模态文件对话框打开期间一律不收起，避免把对话框属主隐藏导致对话框被吞）。
+fn can_auto_hide_panel(visible: bool, was_active: bool, dragging: bool, menu_open: bool, ctx_open: bool, file_dialog_open: bool) -> bool {
+    visible && was_active && !dragging && !menu_open && !ctx_open && !file_dialog_open
+}
 /// 日历右键快捷菜单正打开（同上，菜单期间不放行面板失活自动收起）
 static CTX_MENU_OPEN: AtomicU32 = AtomicU32::new(0);
 /// 本帧是否需要重绘。只有会改变自绘内容的窗口消息才置 true；
@@ -110,6 +130,7 @@ const WS_EX_TOPMOST: u32 = 0x0000_0008;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 
+const WM_NCHITTEST: u32 = 0x0084;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_TIMER: u32 = 0x0113;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -253,6 +274,7 @@ unsafe extern "system" {
     fn KillTimer(hwnd: *mut c_void, id: usize) -> i32;
     fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
     fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
     fn DestroyWindow(hwnd: *mut c_void) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> i32;
@@ -784,6 +806,47 @@ fn pick_audio_dialog(owner: *mut c_void) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
+/// 弹出系统文件选择框选择自定义皮肤背景图片（取消返回 None）。
+fn pick_skin_dialog(owner: *mut c_void) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    let filter: Vec<u16> = "图片文件\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff\0PNG 图片\0*.png\0JPEG 图片\0*.jpg;*.jpeg\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "选择皮肤背景图片".encode_utf16().chain(std::iter::once(0)).collect();
+    let def_ext: Vec<u16> = "png".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner,
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: 0x0000_0008 | 0x0000_1000 | 0x0000_0800, // NOCHANGEDIR | FILEMUSTEXIST | PATHMUSTEXIST
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: def_ext.as_ptr(),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
 fn write_bmp(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> std::io::Result<()> {
     let row = w as usize * 4;
     let data_size = row * h as usize;
@@ -806,7 +869,14 @@ fn write_bmp(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> std::io::Re
     for y in (0..h as usize).rev() {
         let line = &bgra[y * row..(y + 1) * row];
         for px in line.chunks_exact(4) {
-            out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            // 预乘 alpha 叠到白色背景上，避免离屏 BMP 透明圆角显示成黑角
+            let inv = 255u32 - px[3] as u32;
+            out.extend_from_slice(&[
+                (px[0] as u32 + inv).min(255) as u8,
+                (px[1] as u32 + inv).min(255) as u8,
+                (px[2] as u32 + inv).min(255) as u8,
+                255,
+            ]);
         }
     }
     std::fs::write(path, out)
@@ -832,6 +902,20 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
     let mut ui = Ui::new(today, hms);
     ui.hms = hms;
     let cfg0 = store::load();
+    // 皮肤离屏测试支持：ZHISHI_SKIN（皮肤 id）/ ZHISHI_SKIN_FILE（自定义图片路径）/ ZHISHI_SKIN_LEVEL（0..4）
+    let skin_name = std::env::var("ZHISHI_SKIN").unwrap_or_else(|_| cfg0.skin.clone());
+    theme::set_skin(&skin_name);
+    let skin_file = std::env::var("ZHISHI_SKIN_FILE")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .or_else(|| cfg0.skin_file.as_ref().map(std::path::PathBuf::from));
+    theme::set_custom_skin_file(skin_file);
+    let skin_lv = std::env::var("ZHISHI_SKIN_LEVEL")
+        .ok()
+        .and_then(|s| s.parse::<u8>().ok())
+        .or(cfg0.skin_level)
+        .unwrap_or(2);
+    zhishi_calendar::ui::set_skin_level(skin_lv);
     ui.tray_icon = cfg0.tray_icon.unwrap_or(true);
     ui.chime = cfg0.chime.clone();
     ui.default_time = cfg0.default_time.clone().unwrap_or_else(|| "09:00".into());
@@ -1081,7 +1165,7 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
     }
 
     match state.as_str() {
-        "settings" | "settings_city" | "settings_sug" | "settings_sug6" | "about" | "settings_help" | "features"
+        "settings" | "settings_city" | "settings_sug" | "settings_sug6" | "about" | "settings_help" | "features" | "skin_tab"
         | "features_pick" | "features_hour" | "features_custom" | "features_del" | "features_play" | "features_chime_off" => {
             use zhishi_calendar::ui_settings::{Settings, StTab, WxMode};
             let mut st = Settings::new(WxMode::Auto, "北京");
@@ -1096,6 +1180,9 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
             st.ev_count = ui.ev_count;
             st.chime = ui.chime.clone();
             match state.as_str() {
+                "skin_tab" => {
+                    st.tab = StTab::Skin;
+                }
                 "settings_city" => {
                     st.mode = WxMode::City;
                 }
@@ -1203,6 +1290,7 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
     let ph = (lh * scale).round() as u32;
     let rt = device.create_render_target(pw, ph)?;
     rt.draw(|s| {
+        s.clear(windows_canvas::ColorF::new(0.0, 0.0, 0.0, 0.0));
         s.set_transform(&Matrix3x2::scale(scale, scale));
         match state.as_str() {
             "wxc" => {
@@ -1232,6 +1320,7 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
             "write_bmp failed",
         );
     }
+    zhishi_calendar::ui::clear_skin_bitmap_cache();
     Ok(())
 }
 
@@ -1314,6 +1403,8 @@ struct App {
     last_tick_min: Option<i64>,
     /// 请求打开自定义提示音文件选择框（在借用释放后的渲染循环里执行模态对话框）
     pending_audio_pick: bool,
+    /// 请求打开自定义皮肤图片选择框（同样在渲染循环借用释放后执行）
+    pending_skin_pick: bool,
     /// 日历悬停气泡缓存对应的日期键
     ev_tip_key: Option<String>,
     /// 正在退出：已还原时钟并卸载钩子，禁止任何再次附着（消息循环收尾还会再跑一帧 render）
@@ -1383,6 +1474,57 @@ impl App {
     fn save_cfg(&mut self) {
         store::save(&self.cfg);
         self.cfg_sig = store::file_sig(&store::config_path());
+    }
+
+    /// 把用户选择的皮肤图片复制到数据目录 `skins/` 下并启用 custom 皮肤。
+    /// 复制而非引用原图路径，避免用户移动/删除原图或 U 盘拔出后皮肤失效。
+    fn apply_skin_image(&mut self, src: &str) -> Result<(), String> {
+        let src_p = std::path::Path::new(src);
+        let meta = std::fs::metadata(src_p).map_err(|e| format!("无法读取图片：{e}"))?;
+        if !meta.is_file() {
+            return Err("所选路径不是文件".into());
+        }
+        if meta.len() > 40 * 1024 * 1024 {
+            return Err("图片过大（请选 40MB 以内的图片）".into());
+        }
+        let ext = src_p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "tif" | "tiff") {
+            return Err("不支持的图片格式（支持 PNG/JPG/BMP/WebP/GIF/TIFF）".into());
+        }
+
+        let skins_dir = store::dir().join("skins");
+        std::fs::create_dir_all(&skins_dir).map_err(|e| format!("无法创建 skins 目录：{e}"))?;
+        let tmp_file = skins_dir.join("custom_bg.part");
+        std::fs::copy(src_p, &tmp_file).map_err(|e| format!("复制图片失败：{e}"))?;
+        // 清理旧的 custom_bg.<其它图片扩展名> 副本，只保留最新一份（绝不匹配正在写入的 custom_bg.part）
+        let keep_name = format!("custom_bg.{ext}");
+        if let Ok(rd) = std::fs::read_dir(&skins_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if is_old_skin_copy(name, &keep_name) {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+        let dst = skins_dir.join(format!("custom_bg.{ext}"));
+        if dst.exists() {
+            std::fs::remove_file(&dst).map_err(|e| format!("替换旧图片失败：{e}"))?;
+        }
+        std::fs::rename(&tmp_file, &dst).map_err(|e| format!("保存皮肤图片失败：{e}"))?;
+
+        let dst_str = dst.to_string_lossy().into_owned();
+        self.cfg.skin_file = Some(dst_str.clone());
+        self.cfg.skin = "custom".into();
+        theme::set_custom_skin_file(Some(dst));
+        theme::set_skin("custom");
+        self.save_cfg();
+        Ok(())
     }
 
     /// 启用 / 关闭记事插件：启用时 `LoadLibraryW` 加载 DLL，关闭时立即卸载并释放内存。
@@ -2093,6 +2235,7 @@ impl App {
                 Some(Hot::StInput) => LoadCursorW(std::ptr::null_mut(), IDC_IBEAM),
                 Some(
                     Hot::SettingsBtn
+                    | Hot::SkinBtn
                     | Hot::CloseBtn
                     | Hot::EventsBtn
                     | Hot::StEvSw
@@ -2130,6 +2273,9 @@ impl App {
                     | Hot::AutoStart
                     | Hot::Theme(_)
                     | Hot::Layout(_)
+                    | Hot::StSkin(_)
+                    | Hot::StSkinUpload
+                    | Hot::StSkinLevel(_)
                     | Hot::Help
                     | Hot::RepoLink
                     | Hot::UpdateAction
@@ -2433,6 +2579,14 @@ impl App {
         if old.theme != new.theme {
             theme::apply_pref(&new.theme);
             self.ui.theme = theme::theme_index(&new.theme);
+            changed = true;
+        }
+
+        // 皮肤（预设皮肤 id / 自定义图片路径 / 图片浓度档位）
+        if old.skin != new.skin || old.skin_file != new.skin_file || old.skin_level != new.skin_level {
+            theme::set_skin(&new.skin);
+            theme::set_custom_skin_file(new.skin_file.as_ref().map(std::path::PathBuf::from));
+            zhishi_calendar::ui::set_skin_level(new.skin_level.unwrap_or(2));
             changed = true;
         }
 
@@ -2778,6 +2932,34 @@ impl App {
                 }
                 Act::ChimePickFile => {
                     self.pending_audio_pick = true;
+                }
+                Act::SetSkin(i) => {
+                    self.ui.skin_err = None;
+                    if i == 5 {
+                        // 第 6 张「自定义图片」色卡：已有图片则直接启用；未上传过则引导上传
+                        let has_file = self.cfg.skin_file.as_ref().map(|f| std::path::Path::new(f).is_file()).unwrap_or(false);
+                        if has_file {
+                            self.cfg.skin = "custom".into();
+                            theme::set_skin("custom");
+                            self.save_cfg();
+                        } else {
+                            self.pending_skin_pick = true;
+                        }
+                    } else {
+                        let id = theme::SKIN_PRESETS[(i as usize).min(4)].0;
+                        self.cfg.skin = id.to_string();
+                        theme::set_skin(id);
+                        self.save_cfg();
+                    }
+                }
+                Act::SkinPickFile => {
+                    self.pending_skin_pick = true;
+                }
+                Act::SetSkinLevel(lv) => {
+                    let v = lv.min(4);
+                    self.cfg.skin_level = Some(v);
+                    zhishi_calendar::ui::set_skin_level(v);
+                    self.save_cfg();
                 }
             }
         }
@@ -3361,6 +3543,28 @@ fn handle_ev_message(
 ) -> Option<isize> {
     NEED_PAINT.store(true, Ordering::Relaxed);
     match msg {
+        WM_NCHITTEST => {
+            // 圆角外四角透明区点击穿透给下方窗口
+            let sx = (lparam & 0xffff) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut rc = WinRect::default();
+            if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
+                let scale = app.try_borrow().map(|a| a.ev_scale).unwrap_or(1.0);
+                let w = (rc.right - rc.left) as f32 / scale;
+                let h = (rc.bottom - rc.top) as f32 / scale;
+                let px = (sx - rc.left) as f32 / scale;
+                let py = (sy - rc.top) as f32 / scale;
+                if px >= 0.0
+                    && py >= 0.0
+                    && px <= w
+                    && py <= h
+                    && zhishi_calendar::ui::outside_rounded_corners(px, py, w, h)
+                {
+                    return Some(-1); // HTTRANSPARENT
+                }
+            }
+            None
+        }
         WM_CLOSE => {
             if let Ok(mut a) = app.try_borrow_mut() {
                 a.sync_now();
@@ -3607,6 +3811,27 @@ fn handle_pop_message(
 ) -> Option<isize> {
     NEED_PAINT.store(true, Ordering::Relaxed);
     match msg {
+        WM_NCHITTEST => {
+            let sx = (lparam & 0xffff) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut rc = WinRect::default();
+            if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
+                let scale = app.try_borrow().map(|a| a.pop_scale.max(0.1)).unwrap_or(1.0);
+                let w = (rc.right - rc.left) as f32 / scale;
+                let h = (rc.bottom - rc.top) as f32 / scale;
+                let px = (sx - rc.left) as f32 / scale;
+                let py = (sy - rc.top) as f32 / scale;
+                if px >= 0.0
+                    && py >= 0.0
+                    && px <= w
+                    && py <= h
+                    && zhishi_calendar::ui::outside_rounded_corners(px, py, w, h)
+                {
+                    return Some(-1); // HTTRANSPARENT
+                }
+            }
+            None
+        }
         WM_CLOSE => {
             if let Ok(mut a) = app.try_borrow_mut() {
                 a.pop_hide();
@@ -3701,6 +3926,7 @@ fn maybe_dump_state(a: &App) {
     let today_badge = st.ev_counts.get(&zhishi_calendar::ui::day_key(st.today)).copied().unwrap_or(0);
     let settings_tab = st.settings.as_ref().map(|s| match s.tab {
         zhishi_calendar::ui_settings::StTab::General => "general",
+        zhishi_calendar::ui_settings::StTab::Skin => "skin",
         zhishi_calendar::ui_settings::StTab::Features => "features",
         zhishi_calendar::ui_settings::StTab::About => "about",
     });
@@ -3714,6 +3940,10 @@ fn maybe_dump_state(a: &App) {
         "panel_h": a.panel_h,
         "landscape": st.landscape,
         "dark": zhishi_calendar::theme::is_dark(),
+        "skin": zhishi_calendar::theme::skin_id(),
+        "skin_level": zhishi_calendar::ui::skin_level(),
+        "skin_file": a.cfg.skin_file,
+        "skin_err": a.ui.skin_err,
         "tray_icon": st.tray_icon,
         "auto_start": st.auto_start,
         "events_on": st.events_on,
@@ -3787,16 +4017,40 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
         return Some(0);
     }
     match msg {
+        WM_NCHITTEST => {
+            // 圆角外四角透明区点击穿透给下方窗口
+            let sx = (lparam & 0xffff) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut rc = WinRect::default();
+            if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
+                let scale = app.try_borrow().map(|a| a.scale).unwrap_or(1.0);
+                let w = (rc.right - rc.left) as f32 / scale;
+                let h = (rc.bottom - rc.top) as f32 / scale;
+                let px = (sx - rc.left) as f32 / scale;
+                let py = (sy - rc.top) as f32 / scale;
+                if px >= 0.0
+                    && py >= 0.0
+                    && px <= w
+                    && py <= h
+                    && zhishi_calendar::ui::outside_rounded_corners(px, py, w, h)
+                {
+                    return Some(-1); // HTTRANSPARENT
+                }
+            }
+            None
+        }
         WM_ACTIVATE => {
             if let Ok(mut a) = app.try_borrow_mut() {
                 if (wparam & 0xffff) != 0 {
                     a.was_active = true;
-                } else if a.visible
-                    && a.was_active
-                    && !a.dragging
-                    && MENU_OPEN.load(Ordering::Relaxed) == 0
-                    && CTX_MENU_OPEN.load(Ordering::Relaxed) == 0
-                {
+                } else if can_auto_hide_panel(
+                    a.visible,
+                    a.was_active,
+                    a.dragging,
+                    MENU_OPEN.load(Ordering::Relaxed) != 0,
+                    CTX_MENU_OPEN.load(Ordering::Relaxed) != 0,
+                    FILE_DIALOG_OPEN.load(Ordering::Relaxed) != 0,
+                ) {
                     a.hide_panel();
                 }
             }
@@ -4000,6 +4254,9 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
         WM_TIMER => {
             // 守卫定时器：鼠标按下且位于面板外 → 自动收起（比等待失活更可靠）
             if wparam == 2 {
+                if FILE_DIALOG_OPEN.load(Ordering::Relaxed) != 0 {
+                    return None;
+                }
                 if let Ok(mut a) = app.try_borrow_mut() {
                     if a.visible && !a.dragging {
                         let hwnd = a.hwnd;
@@ -4029,6 +4286,88 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
             None
         }
         _ => None,
+    }
+}
+
+/// 同一 UI 线程共享的 DirectComposition 基础设施：一个 DispatcherQueue + 一个 Compositor + 一个 GraphicsDevice，
+/// 供主面板、记事窗口、提醒弹窗各自的 CompositionHost 复用。
+struct CompositionShared {
+    // _queue 声明在最前：保证最后析构（其余合成对象先释放）
+    _queue: Option<windows_composition::DispatcherQueueController>,
+    compositor: windows_composition::Compositor,
+    graphics: windows_composition::CompositionGraphicsDevice,
+}
+
+impl CompositionShared {
+    fn new(device: &GpuDevice) -> windows_canvas::Result<Self> {
+        use windows_composition::{Compositor, DispatcherQueueController};
+        zhishi_calendar::ui::ensure_thread_com();
+        let queue = DispatcherQueueController::create_on_current_thread().ok();
+        let compositor = Compositor::new()?;
+        let graphics = device.create_graphics_device(&compositor)?;
+        Ok(Self {
+            _queue: queue,
+            compositor,
+            graphics,
+        })
+    }
+}
+
+/// 无边框窗口 DirectComposition 透明圆角呈现宿主：内容直接以预乘 alpha 提交给桌面合成器，
+/// 圆角外部像素 alpha=0 真透明，Win10/Win11 圆角形状完全一致，无 DWM 圆角裁切错位。
+struct CompositionHost {
+    _compositor: windows_composition::Compositor,
+    _target: windows_composition::DesktopWindowTarget,
+    _sprite: windows_composition::SpriteVisual,
+    surface: windows_composition::CompositionDrawingSurface,
+    _brush: windows_composition::CompositionSurfaceBrush,
+}
+
+impl CompositionHost {
+    fn new(shared: &CompositionShared, window: &Window, px_w: u32, px_h: u32) -> windows_canvas::Result<Self> {
+        use windows_composition::{BorderMode, SurfaceStretch};
+        let compositor = &shared.compositor;
+        let target = compositor.create_desktop_window_target(window, false)?;
+        let sprite = compositor.create_sprite_visual();
+        sprite.set_size(px_w as f32, px_h as f32);
+        sprite.set_border_mode(BorderMode::Soft);
+        target.set_root(&sprite);
+        let surface = shared.graphics.create_drawing_surface(px_w as f32, px_h as f32)?;
+        surface.resize(px_w as i32, px_h as i32)?;
+        let brush = compositor.create_surface_brush(&surface);
+        brush.set_stretch(SurfaceStretch::None);
+        sprite.set_brush(&brush);
+        Ok(Self {
+            _compositor: shared.compositor.clone(),
+            _target: target,
+            _sprite: sprite,
+            surface,
+            _brush: brush,
+        })
+    }
+
+    fn resize(&mut self, px_w: u32, px_h: u32) -> bool {
+        if self.surface.resize(px_w as i32, px_h as i32).is_ok() {
+            self._sprite.set_size(px_w as f32, px_h as f32);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn draw_with(&self, scale: f32, f: impl FnOnce(&windows_canvas::DrawingSession<'_>)) -> windows_canvas::Result<()> {
+        use windows_canvas::{CanvasCompositionExt, ColorF};
+        self.surface.draw(|s| {
+            let cur = s.transform();
+            let mut m = Matrix3x2::scale(scale, scale);
+            m.m31 = cur.m31 * scale;
+            m.m32 = cur.m32 * scale;
+            s.set_transform(&m);
+            s.clear(ColorF::new(0.0, 0.0, 0.0, 0.0));
+            f(s);
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 
@@ -4096,6 +4435,9 @@ fn run() -> windows_canvas::Result<()> {
     ui.auto_start = auto_start;
     theme::apply_pref(&cfg.theme);
     ui.theme = theme::theme_index(&cfg.theme);
+    theme::set_skin(&cfg.skin);
+    theme::set_custom_skin_file(cfg.skin_file.as_ref().map(std::path::PathBuf::from));
+    zhishi_calendar::ui::set_skin_level(cfg.skin_level.unwrap_or(2));
     if mock_mode {
         // 验收/调试：用内置模拟数据展示完整天气 UI
         ui.wx = WxView::Ok(zhishi_calendar::wx::mock());
@@ -4177,6 +4519,7 @@ fn run() -> windows_canvas::Result<()> {
         ev_scale: sys_scale,
         last_tick_min: None,
         pending_audio_pick: false,
+        pending_skin_pick: false,
         ev_tip_key: None,
         quitting: false,
         update_zip: None,
@@ -4209,7 +4552,8 @@ fn run() -> windows_canvas::Result<()> {
         .create()?;
     let ev_hwnd = ev_window.hwnd() as usize;
     unsafe {
-        let pref: u32 = 2;
+        // 记事窗口：交由 DirectComposition 逐像素透明圆角呈现，DWM 不再二次圆角，去掉系统 1px 边框
+        let pref: u32 = 1;
         DwmSetWindowAttribute(ev_hwnd as *mut c_void, 33, &pref as *const u32 as *const c_void, 4);
         let none: u32 = 0xFFFF_FFFE;
         DwmSetWindowAttribute(ev_hwnd as *mut c_void, 34, &none as *const u32 as *const c_void, 4);
@@ -4232,7 +4576,7 @@ fn run() -> windows_canvas::Result<()> {
         .create()?;
     let pop_hwnd = pop_window.hwnd() as usize;
     unsafe {
-        // 提醒弹窗保持直角：DWMWA_WINDOW_CORNER_PREFERENCE=33, DWMWCP_DONOTROUND=1（Win11 22H2+ 生效）
+        // 提醒弹窗同样走 DirectComposition 透明圆角，DWM 不再二次圆角，去掉系统 1px 边框
         let pref: u32 = 1;
         DwmSetWindowAttribute(pop_hwnd as *mut c_void, 33, &pref as *const u32 as *const c_void, 4);
         let none: u32 = 0xFFFF_FFFE;
@@ -4241,8 +4585,8 @@ fn run() -> windows_canvas::Result<()> {
 
     let hwnd = window.hwnd() as usize;
     unsafe {
-        // DWMWA_WINDOW_CORNER_PREFERENCE=33, DWMWCP_ROUND=2（Win11 22H2+ 生效，其余版本无操作）
-        let pref: u32 = 2;
+        // DWMWA_WINDOW_CORNER_PREFERENCE=33, DWMWCP_DONOTROUND=1：圆角完全由 DirectComposition alpha 决定，DWM 不裁角
+        let pref: u32 = 1;
         DwmSetWindowAttribute(hwnd as *mut c_void, 33, &pref as *const u32 as *const c_void, 4);
         // DWMWA_BORDER_COLOR=34, DWMWA_COLOR_NONE（去掉 1px 系统描边）
         let none: u32 = 0xFFFF_FFFE;
@@ -4338,16 +4682,15 @@ fn run() -> windows_canvas::Result<()> {
             )
         };
     }
-    let mut chain = device.create_swap_chain_for_window(&window, want_w as u32, want_h as u32)?;
-    chain.set_dpi(96.0 * scale, 96.0 * scale);
+    let comp_shared = CompositionShared::new(&device)?;
+    let mut main_host = CompositionHost::new(&comp_shared, &window, want_w as u32, want_h as u32)?;
     let ev_px_w = dpi_pixels(evui::WIN_W.round() as i32, scale) as u32;
     let ev_px_h = (evui::WIN_H * scale).round() as u32;
-    let mut ev_chain = device.create_swap_chain_for_window(&ev_window, ev_px_w, ev_px_h)?;
-    ev_chain.set_dpi(96.0 * scale, 96.0 * scale);
+    let mut ev_host = CompositionHost::new(&comp_shared, &ev_window, ev_px_w, ev_px_h)?;
     let pop_px_w = dpi_pixels(evui::POPUP_W.round() as i32, scale).max(1) as u32;
     let pop_px_h = (186.0 * scale).round().max(1.0) as u32;
-    let mut pop_chain = device.create_swap_chain_for_window(&pop_window, pop_px_w, pop_px_h)?;
-    pop_chain.set_dpi(96.0 * scale, 96.0 * scale);
+    let mut pop_host = CompositionHost::new(&comp_shared, &pop_window, pop_px_w, pop_px_h)?;
+    let mut pop_host_size = (pop_px_w, pop_px_h);
     {
         let mut a = app.borrow_mut();
         a.panel_h = init_h;
@@ -4410,8 +4753,7 @@ fn run() -> windows_canvas::Result<()> {
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            if ev_chain.resize(ew as u32, eh as u32).is_ok() {
-                ev_chain.set_dpi(96.0 * es, 96.0 * es);
+            if ev_host.resize(ew as u32, eh as u32) {
                 ev_dpi_last = ev_dpi;
             }
         }
@@ -4433,10 +4775,10 @@ fn run() -> windows_canvas::Result<()> {
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            if chain.resize(pw as u32, ph as u32).is_ok() {
-                chain.set_dpi(96.0 * new_scale, 96.0 * new_scale);
+            if main_host.resize(pw as u32, ph as u32) {
                 cur_dpi = dpi;
                 app_draw.borrow_mut().scale = new_scale;
+                need_paint = true;
             }
         }
 
@@ -4481,8 +4823,8 @@ fn run() -> windows_canvas::Result<()> {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            if chain.resize(px_w as u32, px_h as u32).is_ok() {
-                chain.set_dpi(96.0 * a.scale, 96.0 * a.scale);
+            if main_host.resize(px_w as u32, px_h as u32) {
+                need_paint = true;
             }
             a.panel_w = need_w;
             a.panel_h = need_h;
@@ -4589,7 +4931,11 @@ fn run() -> windows_canvas::Result<()> {
         if app_draw.borrow().pending_audio_pick {
             app_draw.borrow_mut().pending_audio_pick = false;
             let owner = app_draw.borrow().hwnd;
-            if let Some(path) = pick_audio_dialog(owner) {
+            let picked = {
+                let _scope = FileDialogScope::enter();
+                pick_audio_dialog(owner)
+            };
+            if let Some(path) = picked {
                 let mut a = app_draw.borrow_mut();
                 a.ui.chime.add_file(&path);
                 a.cfg.chime = a.ui.chime.clone();
@@ -4600,6 +4946,35 @@ fn run() -> windows_canvas::Result<()> {
                     st.chime = chime_now;
                 }
                 wake_ui();
+            }
+        }
+
+        // 自定义皮肤图片：模态文件选择框在 App 借用释放后执行
+        if app_draw.borrow().pending_skin_pick {
+            app_draw.borrow_mut().pending_skin_pick = false;
+            let owner = app_draw.borrow().hwnd;
+            let picked = {
+                let _scope = FileDialogScope::enter();
+                pick_skin_dialog(owner)
+            };
+            // 模态框关闭后把焦点交回主面板（保持皮肤页可见，便于立即预览或看到错误提示）
+            unsafe {
+                if IsWindowVisible(owner as *mut c_void) != 0 {
+                    SetForegroundWindow(owner as *mut c_void);
+                }
+            }
+            if let Some(path) = picked {
+                let mut a = app_draw.borrow_mut();
+                match a.apply_skin_image(&path) {
+                    Ok(()) => {
+                        a.ui.skin_err = None;
+                        wake_ui();
+                    }
+                    Err(err) => {
+                        a.ui.skin_err = Some(err);
+                        wake_ui();
+                    }
+                }
             }
         }
 
@@ -4614,18 +4989,14 @@ fn run() -> windows_canvas::Result<()> {
         };
         if main_draw && need_paint {
             let a = app_draw.borrow();
-            let s = chain.begin_draw()?;
-            zhishi_calendar::ui::draw(&painter, &s, &a.ui);
-            drop(s);
-            let _ = chain.present()?;
+            main_host.draw_with(a.scale, |s| zhishi_calendar::ui::draw(&painter, s, &a.ui))?;
         }
         // 记事独立窗口：仅当打开且本帧内容确有变化时绘制（关闭后不占用 GPU 绘制）
         if app_draw.borrow().ev.opened && need_paint {
             let mut a = app_draw.borrow_mut();
-            let s = ev_chain.begin_draw()?;
-            a.ev.draw(&painter, &s);
-            drop(s);
-            let _ = ev_chain.present()?;
+            let sc = a.ev_scale;
+            let ev = &mut a.ev;
+            ev_host.draw_with(sc, |s| ev.draw(&painter, s))?;
         }
         // 测试状态快照只在帧末统一导出：保证 settings_open、徽标与 hots 均来自本帧重绘后的同一状态，
         // 避免在 handle_message 入口先导出「新开关状态 + 旧热区列表」的不一致中间帧。
@@ -4659,7 +5030,7 @@ fn run() -> windows_canvas::Result<()> {
             if let Some((sc, (wl, hl))) = pop_info {
                 let pw = (wl * sc).round().max(1.0) as i32;
                 let ph = (hl * sc).round().max(1.0) as i32;
-                if pop_chain.width() != pw as u32 || pop_chain.height() != ph as u32 {
+                if pop_host_size != (pw as u32, ph as u32) {
                     let mut rc = WinRect::default();
                     unsafe {
                         SystemParametersInfoW(0x0030 /*SPI_GETWORKAREA*/, 0, &mut rc as *mut WinRect as *mut c_void, 0);
@@ -4668,16 +5039,14 @@ fn run() -> windows_canvas::Result<()> {
                     unsafe {
                         SetWindowPos(pop_hwnd as *mut c_void, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE);
                     }
-                    if pop_chain.resize(pw as u32, ph as u32).is_ok() {
-                        pop_chain.set_dpi(96.0 * sc, 96.0 * sc);
+                    if pop_host.resize(pw as u32, ph as u32) {
+                        pop_host_size = (pw as u32, ph as u32);
                     }
                 }
                 let mut a = app_draw.borrow_mut();
                 if a.pop_showing && a.pop.popup.is_some() {
-                    let s = pop_chain.begin_draw()?;
-                    a.pop.draw_popup_window(&painter, &s);
-                    drop(s);
-                    let _ = pop_chain.present();
+                    let pop = &mut a.pop;
+                    pop_host.draw_with(sc, |s| pop.draw_popup_window(&painter, s))?;
                 }
             }
         }
@@ -4700,6 +5069,7 @@ fn run() -> windows_canvas::Result<()> {
         app_draw.borrow_mut().set_timer(delay);
         Ok(false)
     })?;
+    zhishi_calendar::ui::clear_skin_bitmap_cache();
     Ok(())
 }
 
@@ -4718,5 +5088,40 @@ fn main() {
             std::env::temp_dir().join("zhishi-proto-error.log"),
             format!("{e:?}"),
         );
+    }
+}
+
+
+/// 判断 skins 目录下的文件是否为「应清理的旧皮肤副本」：仅限图片扩展名且非当前保留文件名。
+fn is_old_skin_copy(name: &str, keep_name: &str) -> bool {
+    if name == keep_name || !name.starts_with("custom_bg.") {
+        return false;
+    }
+    let suffix = name.trim_start_matches("custom_bg.").to_ascii_lowercase();
+    matches!(suffix.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "tif" | "tiff")
+}
+
+#[cfg(test)]
+mod skin_modal_tests {
+    use super::{can_auto_hide_panel, is_old_skin_copy};
+
+    #[test]
+    fn modal_file_dialog_blocks_auto_hide() {
+        assert!(can_auto_hide_panel(true, true, false, false, false, false));
+        assert!(!can_auto_hide_panel(true, false, false, false, false, true));
+        assert!(!can_auto_hide_panel(true, true, false, false, false, true));
+        assert!(!can_auto_hide_panel(false, true, false, false, false, false));
+    }
+
+    #[test]
+    fn old_skin_cleanup_never_deletes_part_or_current() {
+        // 上传 custom_bg.png 时：临时文件 custom_bg.part 与保留目标 custom_bg.png 都必须存活
+        assert!(!is_old_skin_copy("custom_bg.part", "custom_bg.png"));
+        assert!(!is_old_skin_copy("custom_bg.png", "custom_bg.png"));
+        // 旧的 jpg 副本应被清理；其它用户文件不受影响
+        assert!(is_old_skin_copy("custom_bg.jpg", "custom_bg.png"));
+        assert!(is_old_skin_copy("custom_bg.jpeg", "custom_bg.png"));
+        assert!(!is_old_skin_copy("custom_bg.txt", "custom_bg.png"));
+        assert!(!is_old_skin_copy("other.png", "custom_bg.png"));
     }
 }

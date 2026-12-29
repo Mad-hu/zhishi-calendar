@@ -2,7 +2,7 @@
 
 # Zhishi Calendar (知时日历)
 
-A lightweight native Windows desktop calendar one click on the taskbar clock away: **lunar dates & solar terms · statutory holidays · Chinese almanac · live weather · todos & due reminders · hourly chime** — with plain local JSON files your AI tools can read and edit.
+A lightweight native Windows desktop calendar one click on the taskbar clock away: **lunar dates & solar terms · statutory holidays · Chinese almanac · live weather · todos & due reminders · hourly chime · custom skins** — with plain local JSON files your AI tools can read and edit. Brand mark "Zhi Zhong Cang Shi": a vermilion paper card hiding "时" (time) inside the character.
 
 **Windows 10 / 11 x64 · Rust native (a few MB) · No ads · No account · No telemetry · MIT**
 
@@ -13,21 +13,27 @@ A lightweight native Windows desktop calendar one click on the taskbar clock awa
 
 ## Feature Preview
 
-### 1. Calendar · Lunar & Solar Terms · Almanac · Light / Dark Themes
+### 1. Calendar · Lunar & Solar Terms · Almanac · True Rounded Transparency
 
-Gregorian/lunar dates, 24 solar terms, statutory holiday rest/work badges, and local almanac calculations. Light/dark follows Windows automatically; click the taskbar clock to toggle (right-click for the menu).
+Gregorian/lunar dates, 24 solar terms, statutory holiday rest/work badges, and local almanac calculations. Light/dark follows Windows automatically; click the taskbar clock to toggle (right-click for the menu). DirectComposition per-pixel alpha rounded corners look identical on Windows 10 and 11, with a 1px border that stays legible over light wallpapers.
 
 | Light theme (portrait) | Dark theme (portrait) |
 | :-: | :-: |
 | <img src="docs/screenshots/main.png" width="265" alt="Light main panel"> | <img src="docs/screenshots/main-dark.png" width="265" alt="Dark main panel"> |
 
-### 2. Side-by-side Landscape Layout
+### 2. Skins & Custom Background Images
+
+**Settings → Skin** ships 5 preset color palettes (Default / Vermilion / Celadon / Ink / Lavender) and supports **uploading a custom image** background: both the main panel and notes window follow along, with an adaptive light/dark veil and 5 opacity levels from soft to vivid. A permanent **palette icon** next to the settings gear jumps straight to the Skin page. AI scripts can also set `skin` and `skin_level`.
+
+<p align="center"><img src="docs/screenshots/settings-skin.png" width="300" alt="Skin settings page"></p>
+
+### 3. Side-by-side Landscape Layout
 
 Switches automatically when vertical screen space is tight (or lock Portrait / Landscape in Settings): time, weather and almanac on the left, full calendar on the right; the settings page also adapts into two columns.
 
 <p align="center"><img src="docs/screenshots/landscape.png" width="620" alt="Landscape layout"></p>
 
-### 3. Live Weather & Forecast Details
+### 4. Live Weather & Forecast Details
 
 Auto IP location or city search. Hover the weather area for conditions (feels-like, humidity, wind, UV, 3-day trend); open details for hourly and 7-day forecasts. Offline falls back to cached data marked as stale.
 
@@ -35,25 +41,25 @@ Auto IP location or city search. Hover the weather area for conditions (feels-li
 | :-: | :-: |
 | <img src="docs/screenshots/weather-hover.png" width="245" alt="Weather hover card"> | <img src="docs/screenshots/weather-detail.png" width="390" alt="Weather detail dialog"> |
 
-### 4. Notes Plugin: Todos / Reminders / Anniversaries / Memos
+### 5. Notes Plugin: Todos / Reminders / Anniversaries / Memos
 
-Dedicated icons and status tags per type, lunar dates and recurring schedules. Smooth Chinese IME input, `Ctrl+A/C/X/V` and selection editing; taller multiline auto-wrapping note field (`Enter` saves, `Enter` inside the note box adds a newline).
+Dedicated icons and status tags per type, lunar dates and recurring schedules. Smooth Chinese IME input, `Ctrl+A/C/X/V` and selection editing; taller multiline auto-wrapping note field (`Enter` saves, `Enter` inside the note box adds a newline). The notes window also supports rounded transparent corners and custom skin backdrops.
 
 | Notes list (type icons / tags / complete button) | New note (multiline auto-wrapping) |
 | :-: | :-: |
 | <img src="docs/screenshots/events-list.png" width="295" alt="Notes list"> | <img src="docs/screenshots/events-edit.png" width="295" alt="New note"> |
 
-### 5. Calendar Integration & Due Reminders
+### 6. Calendar Integration & Due Reminders
 
-Unfinished-count badges on dates; hover a date to preview its items, double-click or click the badge to jump to the notes window. Due items pop up a standalone square-cornered topmost reminder (snooze 10 min / done / dismiss) with sound and Windows toast notifications, plus hourly chime and custom sounds.
+Unfinished-count badges on dates; hover a date to preview its items, double-click or click the badge to jump to the notes window. Due items pop up a standalone rounded topmost reminder (snooze 10 min / done / dismiss) with sound and Windows toast notifications, plus hourly chime and custom sounds.
 
 | Hover a date to preview items | Due reminder popup |
 | :-: | :-: |
 | <img src="docs/screenshots/evtip.png" width="235" alt="Date hover summary"> | <img src="docs/screenshots/reminder-popup.png" width="265" alt="Reminder popup"> |
 
-### 6. Feature Settings · Data Reload · Auto Update
+### 7. Feature Settings · Data Reload · Auto Update
 
-Notes plugin loads on demand (unloaded from memory when off). Chime hours, built-in sounds and custom local audio preview in one card. Separate reload buttons for settings vs. notes, plus one-click access to the data folder and AI skill docs. Updates download and verify in the background and apply via "Update now" on the About page.
+Notes plugin loads on demand (unloaded from memory when off). Chime hours, built-in sounds and custom local audio preview in one card. Separate reload buttons for settings vs. notes, plus one-click access to the data folder and AI skill docs. About page shows the same vector brand mark as the app icon; updates download and verify in the background and apply via "Update now".
 
 | Settings → Features | Settings → About (Auto Update) |
 | :-: | :-: |
@@ -84,6 +90,7 @@ Quick notes:
 | --- | --- |
 | Left / right-click taskbar clock (or tray icon) | Toggle panel / Show · Settings… · Exit menu |
 | Double-click date / click badge / click ✎ | Open notes window (double-click a date to create an item for it) |
+| Click palette icon in titlebar | Open Settings → Skin directly to switch or upload a background |
 | Notes editor keys | `Enter` save (newline inside note field), `Esc` cancel/back, `Ctrl+A/C/X/V`, `Shift+Arrow` or drag selection |
 | Calendar keys | `←` / `→` month, `↑` / `↓` week, `T` today, `Esc` close popup/settings or hide panel |
 | Click outside the panel | Hide the main panel |
@@ -109,9 +116,9 @@ cd zhishi-calendar; cargo build --release; cd ..
 # Tests & release gate
 cd zhishi-calendar; cargo test --locked; cd ..
 cd zhishi-events;   cargo test --locked; cd ..
-python tools\smoke.py                                  # 54-state offscreen render smoke test
-python tools\e2e_test.py --report dist/e2e-report.json # 16 real-process mouse/keyboard E2E scenarios
-python tools\release_gate.py verify --tag v1.1.9      # Verify signed Code Review + E2E release gate
+python tools\smoke.py                                  # 61-state offscreen render smoke test
+python tools\e2e_test.py --report dist/e2e-report.json # 17 real-process mouse/keyboard E2E scenarios
+python tools\release_gate.py verify --tag v1.2.0      # Verify signed Code Review + E2E release gate
 
 # Packaging & README screenshots (Inno Setup 6.5+ for installer, INNO_SETUP_HOME to override)
 python tools\package.py            # dist\: Setup exe, zip, SHA256SUMS.txt, update.json

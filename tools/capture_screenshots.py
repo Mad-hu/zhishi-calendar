@@ -86,6 +86,7 @@ SHOTS: list[tuple[str, str, dict[str, str]]] = [
         "ZHISHI_THEME": "dark", "ZHISHI_EVENTS": "1",
         "ZHISHI_SHOT_TITLE": "交房租", "ZHISHI_SHOT_TIME": "20:00",
     }),
+    ("settings-skin.png", "skin_tab", {"ZHISHI_THEME": "light", "ZHISHI_SKIN": "celadon"}),
     ("settings-features.png", "features", {"ZHISHI_THEME": "dark", "ZHISHI_EVENTS": "1"}),
     ("about.png", "about", {"ZHISHI_THEME": "light", "ZHISHI_UPDATE": "ready"}),
 ]

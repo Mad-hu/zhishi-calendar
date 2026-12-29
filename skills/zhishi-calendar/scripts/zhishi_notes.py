@@ -161,6 +161,9 @@ def default_config() -> dict:
             "files": [],
         },
         "default_time": None,
+        "skin": "default",
+        "skin_file": None,
+        "skin_level": 2,
     }
 
 
@@ -323,6 +326,13 @@ def validate_config(data: dict) -> list[str]:
         errs.append("theme 必须是 system / light / dark")
     if data.get("layout", "auto") not in ("auto", "portrait", "landscape"):
         errs.append("layout 必须是 auto / portrait / landscape")
+    if data.get("skin", "default") not in ("default", "vermilion", "celadon", "ink", "lavender", "custom"):
+        errs.append("skin 必须是 default / vermilion / celadon / ink / lavender / custom")
+    if data.get("skin_file") is not None and not isinstance(data.get("skin_file"), str):
+        errs.append("skin_file 必须是字符串路径或 null")
+    sl = data.get("skin_level")
+    if sl is not None and (isinstance(sl, bool) or not isinstance(sl, int) or not (0 <= sl <= 4)):
+        errs.append("skin_level 必须是 0..4 的整数或 null")
     if not isinstance(data.get("events_enabled", False), bool):
         errs.append("events_enabled 必须是 true/false")
     dt = data.get("default_time")
@@ -631,10 +641,10 @@ def cmd_config(d: Path, args: argparse.Namespace) -> None:
             if sub not in cfg["chime"]:
                 raise SystemExit(f"未知配置项：{key}")
             cfg["chime"][sub] = parse_scalar(raw)
-        elif key in ("mode", "auto_start", "tray_icon", "theme", "layout", "events_enabled", "default_time"):
+        elif key in ("mode", "auto_start", "tray_icon", "theme", "layout", "events_enabled", "default_time", "skin", "skin_level"):
             cfg[key] = parse_scalar(raw)
         else:
-            raise SystemExit(f"未知配置项：{key}（可用：mode city auto_start tray_icon theme layout events_enabled default_time chime.*）")
+            raise SystemExit(f"未知配置项：{key}（可用：mode city auto_start tray_icon theme layout events_enabled default_time skin skin_level chime.*）")
     save_config(d, cfg)
     print("已更新 config.json：")
     print(json.dumps(cfg, ensure_ascii=False, indent=2))

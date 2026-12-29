@@ -2150,17 +2150,8 @@ impl EvUi {
         if !self.opened && self.popup.is_none() {
             return;
         }
-        // 窗口底色（圆角由系统 DWM 处理，这里铺满）
-        p.fill_rrect_linear(
-            s,
-            0.0,
-            0.0,
-            WIN_W,
-            WIN_H,
-            0.0,
-            180.0,
-            &[(0.0, pal().panel_top), (1.0, pal().panel_bottom)],
-        );
+        // 窗口底色：与主面板一致（预设皮肤渐变 / 自定义图片 cover + 可读性底衬，统一 10px 圆角透明）
+        crate::ui::draw_panel_backdrop(p, s, WIN_W, WIN_H);
         self.draw_header(p, s);
         match self.mode {
             Mode::List => self.draw_list(p, s),
@@ -2190,6 +2181,8 @@ impl EvUi {
         if let Some(pop) = self.popup.clone() {
             self.draw_popup(p, s, &pop);
         }
+        // 无边框记事窗口圆角外轮廓描边，避免浅色背景下边缘融入桌面
+        crate::ui::draw_window_border(p, s, WIN_W, WIN_H);
     }
 
     fn draw_header(&mut self, p: &Painter, s: &DrawingSession) {
@@ -3352,7 +3345,7 @@ impl EvUi {
     }
 
     fn draw_confirm(&mut self, p: &Painter, s: &DrawingSession, c: &Confirm) {
-        p.fill_rect(s, 0.0, 0.0, WIN_W, WIN_H, rgba(10, 18, 30, 0.42));
+        p.fill_rrect(s, 0.0, 0.0, WIN_W, WIN_H, crate::ui::PANEL_CORNER_R, rgba(10, 18, 30, 0.42));
         self.add_hot(Hot::Mask, 0.0, 0.0, WIN_W, WIN_H);
         let w = 380.0f32;
         let h = 206.0f32;
@@ -3401,12 +3394,12 @@ impl EvUi {
     }
 
     fn draw_popup(&mut self, p: &Painter, s: &DrawingSession, pop: &Popup) {
-        p.fill_rect(s, 0.0, 0.0, WIN_W, WIN_H, rgba(10, 18, 30, 0.46));
+        p.fill_rrect(s, 0.0, 0.0, WIN_W, WIN_H, crate::ui::PANEL_CORNER_R, rgba(10, 18, 30, 0.46));
         self.add_hot(Hot::Mask, 0.0, 0.0, WIN_W, WIN_H);
         let (w, h) = Self::popup_card_size(pop);
         let x = (WIN_W - w) / 2.0;
         let y = (WIN_H - h) / 2.0;
-        p.shadow_rrect(s, x, y, w, h, 0.0, 0.0, 9.0, pal().shadow(0.28));
+        p.shadow_rrect(s, x, y, w, h, crate::ui::PANEL_CORNER_R, crate::ui::PANEL_CORNER_R, 9.0, pal().shadow(0.28));
         self.draw_popup_card(p, s, pop, x, y, w, h);
     }
 
@@ -3416,7 +3409,6 @@ impl EvUi {
         self.hot_clip = None;
         let Some(pop) = self.popup.clone() else { return };
         let (w, h) = Self::popup_card_size(&pop);
-        p.fill_rect(s, 0.0, 0.0, w, h, pal().surface);
         self.draw_popup_card(p, s, &pop, 0.0, 0.0, w, h);
     }
 
@@ -3452,8 +3444,8 @@ impl EvUi {
                 extra_lines += 1;
             }
         }
-        p.fill_rrect(s, x, y, w, h, 0.0, pal().surface);
-        p.inset_border(s, x, y, w, h, 0.0, pal().line(0.08), 1.0);
+        p.fill_rrect(s, x, y, w, h, crate::ui::PANEL_CORNER_R, pal().surface);
+        p.inset_border(s, x, y, w, h, crate::ui::PANEL_CORNER_R, pal().line(0.08), 1.0);
 
         // 图标圆
         let icx = x + 42.0;
@@ -3794,5 +3786,62 @@ mod tests {
         c.files = vec!["  ".into(), "a.mp3".into(), "a.mp3".into()];
         c.normalize();
         assert_eq!(c.files, vec!["a.mp3".to_string()]);
+    }
+
+    #[test]
+    fn note_window_and_popup_have_transparent_rounded_corners() {
+        crate::ui::ensure_thread_com();
+        let device = windows_canvas::GpuDevice::new_warp().expect("warp device");
+        let p = crate::gfx::Painter::new(&device);
+
+        // 1) 记事窗口：四角圆弧外 alpha=0，中心不透明
+        let rt = device
+            .create_render_target(WIN_W.round() as u32, WIN_H.round() as u32)
+            .expect("ev render target");
+        let mut e = EvUi::new();
+        e.today = Date::new(2026, 12, 29);
+        e.opened = true;
+        rt.draw(|s| {
+            s.clear(windows_canvas::ColorF::new(0.0, 0.0, 0.0, 0.0));
+            e.draw(&p, s);
+            Ok(())
+        })
+        .expect("draw ev");
+        let px = rt.read_pixels().expect("read ev pixels");
+        let alpha_at = |buf: &[u8], w: u32, x: u32, y: u32| buf[((y * w + x) * 4 + 3) as usize];
+        let (w0, h0) = (rt.width(), rt.height());
+        assert_eq!(alpha_at(&px, w0, 0, 0), 0, "note top-left corner should be transparent");
+        assert_eq!(alpha_at(&px, w0, w0 - 1, 0), 0, "note top-right corner should be transparent");
+        assert_eq!(alpha_at(&px, w0, 0, h0 - 1), 0, "note bottom-left corner should be transparent");
+        assert_eq!(alpha_at(&px, w0, w0 - 1, h0 - 1), 0, "note bottom-right corner should be transparent");
+        assert!(alpha_at(&px, w0, w0 / 2, h0 / 2) >= 250, "note center should be opaque");
+        drop(rt);
+
+        // 2) 提醒弹窗：四角圆弧外 alpha=0，卡片内部不透明
+        let pop = Popup {
+            items: Vec::new(),
+            chime: true,
+            chime_sound: "chime".into(),
+            today: Date::new(2026, 12, 29),
+        };
+        let (pw, ph) = EvUi::popup_card_size(&pop);
+        let pw_px = pw.round() as u32;
+        let ph_px = ph.round() as u32;
+        let prt = device.create_render_target(pw_px, ph_px).expect("pop render target");
+        let mut pu = EvUi::new();
+        pu.today = Date::new(2026, 12, 29);
+        pu.popup = Some(pop);
+        prt.draw(|s| {
+            s.clear(windows_canvas::ColorF::new(0.0, 0.0, 0.0, 0.0));
+            pu.draw_popup_window(&p, s);
+            Ok(())
+        })
+        .expect("draw pop");
+        let ppx = prt.read_pixels().expect("read pop pixels");
+        assert_eq!(alpha_at(&ppx, pw_px, 0, 0), 0, "popup top-left corner should be transparent");
+        assert_eq!(alpha_at(&ppx, pw_px, pw_px - 1, ph_px - 1), 0, "popup bottom-right corner should be transparent");
+        assert!(alpha_at(&ppx, pw_px, pw_px / 2, ph_px / 2) >= 250, "popup center should be opaque");
+        drop(prt);
+        crate::ui::clear_skin_bitmap_cache();
     }
 }

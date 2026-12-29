@@ -201,20 +201,35 @@ class _MOUSEINPUT(ctypes.Structure):
     _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long), ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_void_p)]
 
 
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_void_p)]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+
 class _INPUT(ctypes.Structure):
-    _fields_ = [("type", wintypes.DWORD), ("mi", _MOUSEINPUT)]
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
 
 
 user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
 user32.SendInput.restype = wintypes.UINT
 
 
-def _send_mouse(flags: int, dx: int = 0, dy: int = 0) -> None:
-    arr = (_INPUT * 1)(_INPUT(0, _MOUSEINPUT(dx, dy, 0, flags, 0, None)))
+def _send_input(item: "_INPUT") -> None:
+    arr = (_INPUT * 1)(item)
     sent = user32.SendInput(1, arr, ctypes.sizeof(_INPUT))
     if sent != 1:
         err = kernel32.GetLastError()
-        raise RuntimeError(f"SendInput 失败：sent={sent}, GetLastError={err}, flags={flags:#x}")
+        raise RuntimeError(f"SendInput 失败：sent={sent}, GetLastError={err}")
+
+
+def _send_mouse(flags: int, dx: int = 0, dy: int = 0) -> None:
+    it = _INPUT()
+    it.type = 0
+    it.u.mi = _MOUSEINPUT(dx, dy, 0, flags, 0, None)
+    _send_input(it)
 
 
 def real_click_screen(sx: int, sy: int, times: int = 1) -> None:
@@ -235,17 +250,26 @@ def real_click_screen(sx: int, sy: int, times: int = 1) -> None:
             time.sleep(0.09)
 
 
+KEYEVENTF_UNICODE = 0x0004
+
+
 def type_ascii(text: str) -> None:
+    """用 SendInput(KEYEVENTF_UNICODE) 直接注入 Unicode 字符，绕过中文输入法组字。
+
+    中文 Windows 默认是微软拼音中文模式，若用 VkKeyScanW+Shift 模拟物理字母键，
+    字母会被输入法吃进去当拼音组字（如 'E2EMilk' 变成汉字候选），导致 E2E 结果不确定。
+    """
     for ch in text:
-        vk = user32.VkKeyScanW(ch) & 0xFF
-        shift = (user32.VkKeyScanW(ch) >> 8) & 1
-        if shift:
-            user32.keybd_event(0x10, 0, 0, None)
-        user32.keybd_event(vk, 0, 0, None)
+        code = ord(ch)
+        down = _INPUT()
+        down.type = 1
+        down.u.ki = _KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, None)
+        _send_input(down)
         time.sleep(0.012)
-        user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, None)
-        if shift:
-            user32.keybd_event(0x10, 0, KEYEVENTF_KEYUP, None)
+        up = _INPUT()
+        up.type = 1
+        up.u.ki = _KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, None)
+        _send_input(up)
         time.sleep(0.012)
 
 
@@ -468,10 +492,34 @@ class CalendarInstance:
     def wheel_to_hot(self, name: str, scope: str = "main") -> None:
         if scope != "main":
             return
-        for _ in range(25):
+        for _ in range(30):
             s = self.snapshot()
+            if not s.get("visible"):
+                # 共享桌面下外部窗口抢焦可能触发「失焦自动收起」，唤醒并恢复原设置页后再重试
+                want_settings = bool(s.get("settings_open"))
+                want_tab = s.get("settings_tab")
+                broadcast_named_msg("ZhishiCalendarShow")
+                self.wait_until(lambda st: st.get("visible"), timeout=5.0, desc="恢复被外部收起的面板")
+                if want_settings and not self.snapshot().get("settings_open"):
+                    try:
+                        self.click_hot("SettingsBtn")
+                    except AssertionError:
+                        pass
+                    time.sleep(0.2)
+                if want_tab and want_tab in ("general", "features", "skin", "about") and self.snapshot().get("settings_open"):
+                    tab_label = {"general": "General", "features": "Features", "skin": "Skin", "about": "About"}[want_tab]
+                    if self.snapshot().get("settings_tab") != want_tab:
+                        try:
+                            self.click_hot(f"StTab({tab_label})")
+                        except AssertionError:
+                            pass
+                time.sleep(0.15)
+                continue
             h = self.find_hot(name, s)
-            assert h, f"未找到热区 {name}"
+            if h is None:
+                # 切 Tab / 开关设置后，状态快照里的热区列表可能比状态字段晚一帧更新，重试等待渲染
+                time.sleep(0.12)
+                continue
             pw = s.get("panel_w") or 372.0
             ph = s.get("panel_h") or 780.0
             yc = h["y"] + h["h"] / 2
@@ -644,17 +692,32 @@ def run_suite(report_path: Path, keep: bool = False) -> dict:
 
         # 5. 布局切换热区与 Tab 切换（真实点击切到功能页）
         begin("features_tab", "切换到「功能」Tab：三卡控件热区完整、右边缘对齐、互不重叠")
-        inst.click_hot("StTab(Features)")
-        inst.wait_until(lambda s: s.get("settings_tab") == "features", desc="切到功能页")
-        for need in ("StEvSw", "StChimeSw", "StReloadCfg", "StReloadNotes"):
-            inst.wheel_to_hot(need)
-        s = inst.snapshot()
-        rcfg = inst.find_hot("StReloadCfg", s)
-        rnotes = inst.find_hot("StReloadNotes", s)
-        assert rcfg and rnotes, "两个重载按钮热区缺失"
-        assert abs((rcfg["x"] + rcfg["w"]) - (rnotes["x"] + rnotes["w"])) < 1.0, "两个重载按钮右边缘未对齐"
-        assert abs(rcfg["y"] - rnotes["y"]) >= rcfg["h"] - 0.5, "两个重载按钮发生重叠"
-        assert "StDefTime" not in {h["name"] for h in s.get("hots", [])}, "已移除的全天提醒时刻热区仍存在"
+        for _attempt in range(4):
+            try:
+                st0 = inst.snapshot()
+                if not st0.get("visible"):
+                    broadcast_named_msg("ZhishiCalendarShow")
+                    inst.wait_until(lambda s: s.get("visible") and user32.IsWindowVisible(int(s["hwnd"])), timeout=5, desc="唤醒主面板")
+                if not inst.snapshot().get("settings_open"):
+                    inst.click_hot("SettingsBtn")
+                    inst.wait_until(lambda s: s.get("settings_open"), timeout=5, desc="重新打开设置页")
+                inst.click_hot("StTab(Features)")
+                inst.wait_until(lambda s: s.get("settings_tab") == "features", desc="切到功能页")
+                for need in ("StEvSw", "StChimeSw", "StReloadCfg", "StReloadNotes"):
+                    inst.wheel_to_hot(need)
+                s = inst.snapshot()
+                rcfg = inst.find_hot("StReloadCfg", s)
+                rnotes = inst.find_hot("StReloadNotes", s)
+                assert rcfg and rnotes, "两个重载按钮热区缺失"
+                assert abs((rcfg["x"] + rcfg["w"]) - (rnotes["x"] + rnotes["w"])) < 1.0, "两个重载按钮右边缘未对齐"
+                assert abs(rcfg["y"] - rnotes["y"]) >= rcfg["h"] - 0.5, "两个重载按钮发生重叠"
+                assert "StDefTime" not in {h["name"] for h in s.get("hots", [])}, "已移除的全天提醒时刻热区仍存在"
+                break
+            except AssertionError:
+                # 仅当失败伴随主面板被外部焦点切换收起/设置被关闭时重试；真实布局断言失败立即抛出
+                st_err = inst.snapshot()
+                if _attempt == 3 or (st_err.get("visible") and st_err.get("settings_open") and st_err.get("settings_tab") == "features"):
+                    raise
         ok("功能页控件齐全、无 StDefTime、重载按钮对齐不重叠")
 
         # 6. 开启记事插件（真实点击 StEvSw）
@@ -754,7 +817,8 @@ def run_suite(report_path: Path, keep: bool = False) -> dict:
         inst.wait_until(lambda st: bool(inst.find_hot("ev::Field(Title)", st)), desc="标题输入框热区就绪")
         inst._raw_click_hot("ev::Field(Title)", "ev", None)
         time.sleep(0.15)
-        user32.SetForegroundWindow(inst.ev_hwnd())
+        # 注意：window_messages 模式下 WM_CHAR 直接投递到记事窗，切勿 SetForegroundWindow 抢真实系统焦点，
+        # 否则会激活用户的中文输入法，把用户真实击键/候选词（WM_IME_COMPOSITION）混进测试草稿导致串字。
         # 先故意多打一个 X 再按退格删掉（验证退格键），再输入英文数字 + 中文
         typed_en = "E2EMilk"
         if NATIVE_INPUT:
@@ -898,6 +962,89 @@ def run_suite(report_path: Path, keep: bool = False) -> dict:
             assert inst.proc is not None and inst.proc.poll() is None and inst.proc.pid == first_pid, "原实例应继续运行且 PID 不变"
             assert list_other_calendar_pids({first_pid}) == [], "不应残留第二个日历进程"
             ok(f"第二个进程 rc=0 自行退出，原实例 PID={first_pid} 弹出主面板")
+
+        # 17. 皮肤系统：设置→皮肤 Tab、预设色卡持久化、图片浓度档位、自定义图片广播与手动重载、恢复默认
+        begin("skin_switch_custom", "皮肤 Tab：预设色卡点击持久化、浓度调节、自定义图片广播重载与恢复默认")
+        st0 = inst.snapshot()
+        if not st0.get("visible"):
+            broadcast_named_msg("ZhishiCalendarShow")
+            inst.wait_until(lambda s: s.get("visible"), timeout=6, desc="唤醒主面板")
+        # 标题栏快捷皮肤图标：固定在设置齿轮左侧，点击直接进入设置·皮肤页
+        if not st0.get("settings_open"):
+            s_title = inst.wait_until(
+                lambda s: inst.find_hot("SkinBtn", s) is not None and inst.find_hot("SettingsBtn", s) is not None,
+                timeout=5, desc="标题栏显示快捷皮肤图标热区",
+            )
+            s_title = s_title if isinstance(s_title, dict) and s_title else inst.snapshot()
+            sk_h = inst.find_hot("SkinBtn", s_title)
+            gear_h = inst.find_hot("SettingsBtn", s_title)
+            assert sk_h is not None and gear_h is not None, "缺少 SkinBtn 或 SettingsBtn 热区"
+            assert abs((sk_h["x"] + sk_h["w"]) - gear_h["x"]) <= 4.0, f"SkinBtn 未紧邻设置齿轮左侧：{sk_h} vs {gear_h}"
+            inst.click_hot("SkinBtn")
+            inst.wait_until(lambda s: s.get("settings_open") and s.get("settings_tab") == "skin", timeout=5, desc="SkinBtn 点击直达皮肤页")
+        inst.click_hot("StTab(Skin)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "skin", desc="切到皮肤页")
+        s_sk = inst.snapshot()
+        for need in [f"StSkin({i})" for i in range(6)] + ["StSkinUpload"] + [f"StSkinLevel({i})" for i in range(5)]:
+            assert inst.find_hot(need, s_sk) is not None, f"皮肤页缺少热区 {need}"
+
+        # 预设皮肤：点击朱砂红立即生效并写入 config.json
+        inst.click_hot("StSkin(1)")
+        inst.wait_until(lambda s: s.get("skin") == "vermilion", desc="切换到朱砂红皮肤")
+        disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert disk_cfg.get("skin") == "vermilion", f"config.json 未持久化皮肤：{disk_cfg.get('skin')}"
+
+        # 图片浓度档位
+        inst.click_hot("StSkinLevel(4)")
+        inst.wait_until(lambda s: s.get("skin_level") == 4, desc="图片浓度切到 4")
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("skin_level") == 4
+
+        # 自定义图片：写入真实 BMP 到 skins/ 并手改 config.json → 广播信号重载立即生效（无后台轮询也可显式触发）
+        skins_dir = inst.data_dir / "skins"
+        skins_dir.mkdir(parents=True, exist_ok=True)
+        sample_bmp = skins_dir / "e2e_custom_skin.bmp"
+        bw, bh = 64, 48
+        row_bytes = (bw * 3 + 3) & ~3
+        rows = bytearray()
+        for yy in range(bh - 1, -1, -1):
+            row = bytearray()
+            for xx in range(bw):
+                row += bytes((int(200 - yy * 2), int(120 + xx), int(80 + xx * 2)))
+            row += b"\x00" * (row_bytes - len(row))
+            rows += row
+        hdr_sz = 54
+        sample_bmp.write_bytes(
+            struct.pack("<2sIHHI", b"BM", hdr_sz + len(rows), 0, 0, hdr_sz)
+            + struct.pack("<IiiHHIIiiII", 40, bw, bh, 1, 24, 0, len(rows), 2835, 2835, 0, 0)
+            + bytes(rows)
+        )
+        raw_cfg_s = json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw_cfg_s["skin"] = "custom"
+        raw_cfg_s["skin_file"] = str(sample_bmp)
+        raw_cfg_s["skin_level"] = 3
+        cfg_path.write_text(json.dumps(raw_cfg_s, ensure_ascii=False), encoding="utf-8")
+        subprocess.run([str(p_port / "zhishi-calendar.exe"), "--reload"], cwd=str(p_port), check=True, timeout=10)
+        inst.wait_until(lambda s: s.get("skin") == "custom", desc="信号重载后启用自定义图片皮肤")
+        assert inst.snapshot().get("skin_level") == 3
+
+        # 外部再改成青瓷皮肤（不发信号），用界面「重载配置」按钮加载 → 预设皮肤重载也正常
+        raw_cfg_s["skin"] = "celadon"
+        cfg_path.write_text(json.dumps(raw_cfg_s, ensure_ascii=False), encoding="utf-8")
+        time.sleep(0.2)
+        inst.click_hot("StTab(Features)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "features", desc="切到功能页找重载配置按钮")
+        inst.wheel_to_hot("StReloadCfg")
+        inst.click_hot("StReloadCfg")
+        inst.wait_until(lambda s: s.get("skin") == "celadon", desc="手动重载配置切换到青瓷皮肤")
+
+        # 恢复默认经典皮肤与默认浓度档位，不污染后续状态
+        inst.click_hot("StTab(Skin)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "skin", desc="回到皮肤页")
+        inst.click_hot("StSkin(0)")
+        inst.wait_until(lambda s: s.get("skin") == "default", desc="恢复经典皮肤")
+        inst.click_hot("StSkinLevel(2)")
+        inst.wait_until(lambda s: s.get("skin_level") == 2, desc="恢复默认浓度档位")
+        ok("皮肤色卡、浓度档位、自定义图片信号重载与配置重载、持久化全部验证通过")
 
     except Exception as e:
         import traceback

@@ -1,6 +1,6 @@
 [package]
 name = "zhishi-calendar"
-version = "1.1.9"
+version = "1.2.0"
 edition = "2024"
 description = "知时日历：轻量的 Windows 桌面日历小工具（月历 / 农历 / 节假日 / 黄历 / 天气）"
 authors = ["Mad-hu"]
@@ -14,7 +14,8 @@ store = []
 
 [dependencies]
 windows-window = "0.101"
-windows-canvas = { version = "0.101", features = ["system"] }
+windows-canvas = { version = "0.101", features = ["system", "composition"] }
+windows-composition = { version = "0.101", features = ["system"] }
 windows-text = "0.101"
 windows-core = "0.101"
 tyme4rs = "1.5"

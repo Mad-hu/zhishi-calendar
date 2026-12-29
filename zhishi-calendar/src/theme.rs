@@ -53,8 +53,8 @@ pub const PK_CELL_BG: ColorF = ColorF::from_rgb8(0xf4, 0xf6, 0xf8);
 pub const CHIP_SOFT: ColorF = ColorF::from_rgb8(0xee, 0xf0, 0xf3);
 pub const OPT_SEL_BG: ColorF = ColorF::from_rgb8(0xf7, 0xfb, 0xff);
 pub const PLACEHOLDER: ColorF = ColorF::from_rgb8(0xa2, 0xa8, 0xb2);
-pub const ABOUT_LOGO_A: ColorF = ColorF::from_rgb8(0x3d, 0x97, 0xe6);
-pub const ABOUT_LOGO_B: ColorF = ColorF::from_rgb8(0x00, 0x67, 0xc0);
+pub const ABOUT_LOGO_A: ColorF = ColorF::from_rgb8(0xed, 0x4c, 0x34);
+pub const ABOUT_LOGO_B: ColorF = ColorF::from_rgb8(0xc5, 0x26, 0x16);
 
 /// rgba(r, g, b, a)，a 为 0..1。
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> ColorF {
@@ -86,7 +86,7 @@ pub fn mix(a: ColorF, b: ColorF, t: f32) -> ColorF {
 // 调色板（浅色 / 深色）：界面绘制统一走 `pal()`，随「外观」设置或系统主题切换。
 // ---------------------------------------------------------------------------
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static DARK: AtomicBool = AtomicBool::new(false);
 
@@ -270,12 +270,221 @@ static DARK_PAL: Palette = Palette {
     about_logo_b: ABOUT_LOGO_B,
 };
 
-/// 当前调色板。
-pub fn pal() -> &'static Palette {
-    if is_dark() {
-        &DARK_PAL
+// ---------- 皮肤系统（预设皮肤调色板 + 自定义图片皮肤背景） ----------
+
+/// 皮肤 id（config.json 的 skin 字段）：
+/// 0=default 经典蓝、1=vermilion 朱砂红、2=celadon 青瓷、3=ink 墨蓝、4=lavender 暮紫、5=custom 自定义图片。
+pub const SKIN_PRESETS: [(&str, &str); 5] = [
+    ("default", "经典"),
+    ("vermilion", "朱砂红"),
+    ("celadon", "青瓷"),
+    ("ink", "墨蓝"),
+    ("lavender", "暮紫"),
+];
+
+static SKIN_IDX: AtomicUsize = AtomicUsize::new(0);
+static CUSTOM_SKIN: AtomicBool = AtomicBool::new(false);
+static SKIN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    static CUSTOM_SKIN_FILE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_skin(id: &str) {
+    let idx = SKIN_PRESETS.iter().position(|(k, _)| *k == id).unwrap_or(0);
+    SKIN_IDX.store(idx, Ordering::Relaxed);
+    CUSTOM_SKIN.store(id == "custom", Ordering::Relaxed);
+    bump_skin_epoch();
+}
+
+pub fn skin_id() -> &'static str {
+    if is_custom_skin() {
+        "custom"
     } else {
-        &LIGHT_PAL
+        SKIN_PRESETS[skin_index().min(4)].0
+    }
+}
+
+pub fn skin_index() -> usize {
+    SKIN_IDX.load(Ordering::Relaxed)
+}
+
+/// 预设皮肤下标 0..4；custom 图片皮肤也返回当前调色板所用的预设下标（custom 使用经典配色保证可读）。
+pub fn palette_skin_index() -> usize {
+    SKIN_IDX.load(Ordering::Relaxed).min(4)
+}
+
+pub fn is_custom_skin() -> bool {
+    CUSTOM_SKIN.load(Ordering::Relaxed)
+}
+
+/// 皮肤或图片文件版本号：每次切换皮肤/更换图片递增，供位图缓存失效重载。
+pub fn skin_epoch() -> u64 {
+    SKIN_EPOCH.load(Ordering::Relaxed)
+}
+
+fn bump_skin_epoch() {
+    SKIN_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn set_custom_skin_file(p: Option<std::path::PathBuf>) {
+    CUSTOM_SKIN_FILE.with(|c| *c.borrow_mut() = p);
+    bump_skin_epoch();
+}
+
+pub fn custom_skin_file() -> Option<std::path::PathBuf> {
+    CUSTOM_SKIN_FILE.with(|c| c.borrow().clone())
+}
+
+/// 自定义图片浓度档位（0..4，越大图片越清晰、底衬越薄）。
+pub const SKIN_LEVEL_LABELS: [&str; 5] = ["淡雅", "偏淡", "适中", "清晰", "原图感"];
+
+pub fn clamp_skin_level(lv: Option<u8>) -> usize {
+    lv.map(|v| (v as usize).min(4)).unwrap_or(2)
+}
+
+/// 图片上方的半透明底衬 alpha：浅色外观用亮底衬、深色外观用暗底衬，保证文字对比度。
+pub fn skin_overlay_alpha(level: usize, dark: bool) -> f32 {
+    const LIGHT_A: [f32; 5] = [0.84, 0.73, 0.62, 0.50, 0.36];
+    const DARK_A: [f32; 5] = [0.88, 0.80, 0.70, 0.58, 0.46];
+    if dark {
+        DARK_A[level.min(4)]
+    } else {
+        LIGHT_A[level.min(4)]
+    }
+}
+
+const fn with_skin_base(
+    base: Palette,
+    top: ColorF,
+    bot: ColorF,
+    accent: ColorF,
+    accent_h: ColorF,
+    accent_t: ColorF,
+    soft: ColorF,
+    soft_h: ColorF,
+) -> Palette {
+    Palette {
+        panel_top: top,
+        panel_bottom: bot,
+        accent,
+        accent_hover: accent_h,
+        accent_text: accent_t,
+        accent_soft: soft,
+        accent_soft_hover: soft_h,
+        accent_border: ColorF::new(accent.r, accent.g, accent.b, 0.42),
+        accent_border_strong: ColorF::new(accent.r, accent.g, accent.b, 0.55),
+        accent_ring: ColorF::new(accent.r, accent.g, accent.b, 0.12),
+        chip_soft_hover: soft_h,
+        pk_cell_hover: soft_h,
+        ..base
+    }
+}
+
+// 朱砂红（呼应朱砂黄历品牌）
+static SKIN_VERMILION_L: Palette = with_skin_base(
+    LIGHT_PAL,
+    ColorF::from_rgb8(0xfd, 0xf8, 0xf2),
+    ColorF::from_rgb8(0xf7, 0xee, 0xe3),
+    ColorF::from_rgb8(0xd8, 0x35, 0x22),
+    ColorF::from_rgb8(0xe5, 0x4a, 0x36),
+    ColorF::from_rgb8(0xc4, 0x2b, 0x1c),
+    ColorF::from_rgb8(0xfb, 0xe9, 0xe4),
+    ColorF::from_rgb8(0xf6, 0xd9, 0xd1),
+);
+static SKIN_VERMILION_D: Palette = with_skin_base(
+    DARK_PAL,
+    ColorF::from_rgb8(0x26, 0x1c, 0x1a),
+    ColorF::from_rgb8(0x1c, 0x14, 0x13),
+    ColorF::from_rgb8(0xc9, 0x4a, 0x35),
+    ColorF::from_rgb8(0xdb, 0x5d, 0x48),
+    ColorF::from_rgb8(0xff, 0x8c, 0x7a),
+    ColorF::from_rgb8(0x3d, 0x23, 0x1e),
+    ColorF::from_rgb8(0x4d, 0x2b, 0x24),
+);
+// 青瓷竹绿
+static SKIN_CELADON_L: Palette = with_skin_base(
+    LIGHT_PAL,
+    ColorF::from_rgb8(0xf2, 0xfa, 0xf6),
+    ColorF::from_rgb8(0xe6, 0xf3, 0xec),
+    ColorF::from_rgb8(0x1f, 0x8a, 0x5b),
+    ColorF::from_rgb8(0x28, 0x9f, 0x6b),
+    ColorF::from_rgb8(0x17, 0x75, 0x4c),
+    ColorF::from_rgb8(0xe2, 0xf4, 0xea),
+    ColorF::from_rgb8(0xd2, 0xed, 0xde),
+);
+static SKIN_CELADON_D: Palette = with_skin_base(
+    DARK_PAL,
+    ColorF::from_rgb8(0x17, 0x25, 0x20),
+    ColorF::from_rgb8(0x11, 0x1c, 0x18),
+    ColorF::from_rgb8(0x25, 0x8a, 0x5e),
+    ColorF::from_rgb8(0x30, 0xa1, 0x6e),
+    ColorF::from_rgb8(0x6f, 0xd8, 0xa3),
+    ColorF::from_rgb8(0x1b, 0x37, 0x2b),
+    ColorF::from_rgb8(0x23, 0x47, 0x37),
+);
+// 墨蓝靛青
+static SKIN_INK_L: Palette = with_skin_base(
+    LIGHT_PAL,
+    ColorF::from_rgb8(0xf2, 0xf5, 0xfc),
+    ColorF::from_rgb8(0xe6, 0xec, 0xfa),
+    ColorF::from_rgb8(0x3b, 0x5b, 0xdb),
+    ColorF::from_rgb8(0x4d, 0x6f, 0xe8),
+    ColorF::from_rgb8(0x2f, 0x4b, 0xc7),
+    ColorF::from_rgb8(0xe7, 0xec, 0xfc),
+    ColorF::from_rgb8(0xd8, 0xe1, 0xf9),
+);
+static SKIN_INK_D: Palette = with_skin_base(
+    DARK_PAL,
+    ColorF::from_rgb8(0x19, 0x20, 0x34),
+    ColorF::from_rgb8(0x12, 0x17, 0x25),
+    ColorF::from_rgb8(0x3f, 0x63, 0xc4),
+    ColorF::from_rgb8(0x51, 0x77, 0xdb),
+    ColorF::from_rgb8(0x8f, 0xae, 0xff),
+    ColorF::from_rgb8(0x21, 0x2d, 0x4f),
+    ColorF::from_rgb8(0x2b, 0x3a, 0x62),
+);
+// 暮山紫
+static SKIN_LAVENDER_L: Palette = with_skin_base(
+    LIGHT_PAL,
+    ColorF::from_rgb8(0xf8, 0xf4, 0xfc),
+    ColorF::from_rgb8(0xef, 0xe7, 0xf8),
+    ColorF::from_rgb8(0x7a, 0x4f, 0xd8),
+    ColorF::from_rgb8(0x8c, 0x63, 0xe6),
+    ColorF::from_rgb8(0x6b, 0x3f, 0xc4),
+    ColorF::from_rgb8(0xf0, 0xe9, 0xfb),
+    ColorF::from_rgb8(0xe5, 0xd9, 0xf7),
+);
+static SKIN_LAVENDER_D: Palette = with_skin_base(
+    DARK_PAL,
+    ColorF::from_rgb8(0x22, 0x1b, 0x30),
+    ColorF::from_rgb8(0x17, 0x12, 0x21),
+    ColorF::from_rgb8(0x7c, 0x55, 0xd4),
+    ColorF::from_rgb8(0x90, 0x6b, 0xe6),
+    ColorF::from_rgb8(0xc4, 0x9f, 0xff),
+    ColorF::from_rgb8(0x33, 0x26, 0x4d),
+    ColorF::from_rgb8(0x42, 0x30, 0x60),
+);
+
+static SKIN_LIGHT_PALS: [Palette; 5] = [LIGHT_PAL, SKIN_VERMILION_L, SKIN_CELADON_L, SKIN_INK_L, SKIN_LAVENDER_L];
+static SKIN_DARK_PALS: [Palette; 5] = [DARK_PAL, SKIN_VERMILION_D, SKIN_CELADON_D, SKIN_INK_D, SKIN_LAVENDER_D];
+
+/// 取第 i 款预设皮肤（0..4）在当前深浅外观下的调色板（供皮肤色卡预览）。
+pub fn preset_palette(i: usize) -> &'static Palette {
+    if is_dark() {
+        &SKIN_DARK_PALS[i.min(4)]
+    } else {
+        &SKIN_LIGHT_PALS[i.min(4)]
+    }
+}
+
+/// 当前调色板：预设皮肤走对应静态调色板；自定义图片皮肤沿用经典深浅配色保证文字可读。
+pub fn pal() -> &'static Palette {
+    let idx = palette_skin_index();
+    if is_dark() {
+        &SKIN_DARK_PALS[idx]
+    } else {
+        &SKIN_LIGHT_PALS[idx]
     }
 }
 

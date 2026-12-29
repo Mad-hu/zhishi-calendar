@@ -20,6 +20,14 @@ REPO = "Mad-hu/zhishi-calendar"
 
 # 各版本重点速览（按版本号配置；新加版本时补充一段即可，未配置的版本自动取 CHANGELOG 小节正文）
 HIGHLIGHTS: dict[str, list[str]] = {
+    "1.2.0": [
+        "**全新品牌 Logo「知中藏时」**：朱砂红渐变方底 + 米色记事纸卡，左侧「矢」旁、右侧「口」内嵌「时」字，一眼点题「知时 · 日历记事」；托盘、exe、安装包与「设置 → 关于」统一为同一套矢量标识。",
+        "**真·透明圆角窗口，Win10 / Win11 一致**：主面板、记事窗口与到点提醒统一改用 DirectComposition 逐像素透明圆角（10px 半径），圆角外像素 alpha=0 真透明，不再出现圆角描边四角露尖，叠加 1px 圆角细描边，浅色壁纸上边界清晰分明。",
+        "**皮肤系统：5 套内置主题色 + 自定义图片皮肤**：「设置 → 皮肤」提供经典 / 朱砂红 / 青瓷 / 墨蓝 / 暮紫 5 套色卡（与深/浅外观自动搭配），支持上传本地图片（PNG / JPG / BMP / WebP 等）作为面板、记事窗背景，提供「淡雅 → 原图感」5 档背景图浓度自由平衡美观与文字可读性，选择自动保存。",
+        "**标题栏快捷换肤入口**：主面板顶部设置齿轮左侧新增常驻调色盘图标，一键直达「设置 → 皮肤」。",
+        "**AI 工具同步支持换肤**：`zhishi_notes.py config set` 新增 `skin`（预设 id / `custom`）与 `skin_level`（0..4）字段校验与自动重载广播。",
+        "**细节修复与加固**：修复圆角描边在 Win10 四角出尖、文件选择框触发主面板失焦收起吞掉对话框、上传临时 `.part` 文件被旧副本清理误删导致自定义图片上传失败等问题；发布门禁与 E2E 覆盖快捷皮肤入口与皮肤重载。",
+    ],
     "1.1.8": [
         "**全新「记事」插件（默认关闭，按需启用不占内存）**：待办 / 提醒 / 纪念日 / 备忘四类事项，支持农历日期与 6 种周期重复（每天、每 N 天、每周、每月、每年、每小时），待办按次勾选完成。日历格子右上角显示未完成数徽标，悬停日期可预览当天事项摘要，双击日期或点击徽标直接新建。",
         "**到点提醒弹窗 + 整点报时**：独立置顶提醒弹窗（直角卡片），支持「稍后 10 分钟 / 完成 / 知道了」、弹窗+响铃、Windows 系统通知；整点报时可设时段与分钟，内置清脆钟声 / 叮咚 / 木质轻敲三种音色，支持本地自定义音频（mp3/wav/m4a）与试听/停止。",
@@ -58,23 +66,23 @@ def build(tag: str) -> str:
         highlights_md = "\n".join(l for l in body.splitlines() if l.startswith("- "))[:1200] or "详见下方完整变更明细。"
 
     gallery_md = f"""
-**记事与提醒（v1.1.8 全新能力）**
+**皮肤与主题（v1.2.0 新增）**
 
-| 记事列表（四类专属图标 / 状态标签） | 新建记事（多行备注自动折行） |
-| :---: | :---: |
-| <img src="{raw_base}/events-list.png" width="380"> | <img src="{raw_base}/events-edit.png" width="380"> |
-
-**主面板与布局**
-
-| 竖版主面板 · 浅色 | 竖版主面板 · 深色 | 横版左右布局 |
+| 设置 → 皮肤（5 套预设 + 自定义图片） | 浅色主面板（调色盘快捷换肤） | 深色主面板 |
 | :---: | :---: | :---: |
-| <img src="{raw_base}/main.png" width="235"> | <img src="{raw_base}/main-dark.png" width="235"> | <img src="{raw_base}/landscape.png" width="235"> |
+| <img src="{raw_base}/settings-skin.png" width="235"> | <img src="{raw_base}/main.png" width="235"> | <img src="{raw_base}/main-dark.png" width="235"> |
 
-**弹窗、设置与天气**
+**记事与提醒**
 
-| 直角提醒弹窗 | 设置 · 功能（插件 / 报时 / 数据目录） | 天气详情 |
+| 记事列表（四类专属图标 / 状态标签） | 新建记事（多行备注自动折行） | 圆角提醒弹窗 |
 | :---: | :---: | :---: |
-| <img src="{raw_base}/reminder-popup.png" width="300"> | <img src="{raw_base}/settings-features.png" width="235"> | <img src="{raw_base}/weather-detail.png" width="235"> |
+| <img src="{raw_base}/events-list.png" width="235"> | <img src="{raw_base}/events-edit.png" width="235"> | <img src="{raw_base}/reminder-popup.png" width="235"> |
+
+**布局、设置与天气**
+
+| 横版左右布局 | 设置 · 功能 | 关于页（新 Logo / 自动更新） | 天气详情 |
+| :---: | :---: | :---: | :---: |
+| <img src="{raw_base}/landscape.png" width="235"> | <img src="{raw_base}/settings-features.png" width="235"> | <img src="{raw_base}/about.png" width="235"> | <img src="{raw_base}/weather-detail.png" width="235"> |
 """
 
     guide_md = f"""

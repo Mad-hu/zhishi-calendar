@@ -14,6 +14,7 @@ pub enum Hot {
     Titlebar,
     /// 标题栏「记事」入口（插件启用时显示在设置齿轮左侧）
     EventsBtn,
+    SkinBtn,
     SettingsBtn,
     CloseBtn,
     WxTrigger,
@@ -81,6 +82,12 @@ pub enum Hot {
     /// 功能页选择弹层：遮罩（点空白/关闭）与选项（0..=23 小时；100+m 分钟）
     StPickMask,
     StPickVal(u16),
+    /// 设置→皮肤：预设皮肤色卡（0..4）或自定义图片卡（5）
+    StSkin(u8),
+    /// 设置→皮肤：上传自定义皮肤图片按钮
+    StSkinUpload,
+    /// 设置→皮肤：图片浓度档位（0..4）
+    StSkinLevel(u8),
 }
 
 /// 需要宿主（窗口 / 网络 / 持久化）处理的动作。
@@ -131,6 +138,12 @@ pub enum Act {
     OpenDataDir,
     /// 打开 AI 技能说明（skills\zhishi-calendar\SKILL.md）
     OpenSkills,
+    /// 切换皮肤（0..4 预设索引；5 = 启用自定义图片皮肤，若尚未上传过图片则弹出上传对话框）
+    SetSkin(u8),
+    /// 打开本地图片选择框上传自定义皮肤图片
+    SkinPickFile,
+    /// 调整自定义皮肤图片浓度档位（0..4）
+    SetSkinLevel(u8),
 }
 
 impl Ui {
@@ -291,6 +304,7 @@ impl Ui {
                 }
             }
             Hot::EventsBtn => self.acts.push(Act::OpenEvents),
+            Hot::SkinBtn => self.open_settings_skin(),
             Hot::SettingsBtn => self.open_settings(),
             Hot::CloseBtn => self.acts.push(Act::CloseWindow),
             Hot::WxTrigger => {
@@ -500,6 +514,15 @@ impl Ui {
             Hot::StChimeFile if self.settings.as_ref().is_none_or(|st| st.chime.on) => {
                 self.acts.push(Act::ChimePickFile);
             }
+            Hot::StSkin(i) => {
+                self.acts.push(Act::SetSkin(i));
+            }
+            Hot::StSkinUpload => {
+                self.acts.push(Act::SkinPickFile);
+            }
+            Hot::StSkinLevel(lv) => {
+                self.acts.push(Act::SetSkinLevel(lv));
+            }
             _ => {}
         }
 
@@ -630,6 +653,15 @@ impl Ui {
         }
         self.settings_anim.fire(self.now);
         self.search_due = None;
+    }
+
+    /// 打开设置并直接进入「皮肤」页（标题栏快捷皮肤按钮）。
+    pub fn open_settings_skin(&mut self) {
+        self.open_settings();
+        if let Some(st) = &mut self.settings {
+            st.tab = StTab::Skin;
+            st.scroll = 0.0;
+        }
     }
 
     /// 设置页滚轮滚动（delta 为 WM_MOUSEWHEEL 的原始增量，120 = 一格）。

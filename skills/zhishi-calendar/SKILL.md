@@ -139,7 +139,10 @@ python scripts/zhishi_notes.py --data-dir "D:\ZhishiCalendar\data" path
     "files": []
   },
   "default_time": "09:00",
-  "tray_icon": true
+  "tray_icon": true,
+  "skin": "default",
+  "skin_file": null,
+  "skin_level": 2
 }
 ```
 
@@ -151,6 +154,9 @@ python scripts/zhishi_notes.py --data-dir "D:\ZhishiCalendar\data" path
 | `tray_icon` | `true` / `false` / `null` | 是否显示系统托盘图标（默认 `true`；隐藏后仍可用任务栏时钟左键/右键菜单，或再次双击桌面快捷方式弹出日历） |
 | `theme` | `"system"` 跟随系统 / `"light"` 浅色 / `"dark"` 深色 | 外观 |
 | `layout` | `"auto"` / `"portrait"` 竖版 / `"landscape"` 左右 | 面板布局；`auto` = 屏幕高度不足时自动左右 |
+| `skin` | `"default"` 经典 / `"vermilion"` 朱砂红 / `"celadon"` 青瓷 / `"ink"` 墨蓝 / `"lavender"` 暮紫 / `"custom"` 自定义图片 | 面板皮肤（与 `theme` 深浅外观叠加；切换后保存配置并发重载信号即可立即生效） |
+| `skin_file` | 图片绝对路径或 `null` | `skin:"custom"` 时使用的背景图（界面「设置 → 皮肤 → 上传图片」会自动复制图片到 `skins/` 目录并写入此字段） |
+| `skin_level` | `0..4` 整数或 `null` | 自定义图片背景浓度（`0` 最淡雅底衬最厚 → `4` 图片最清晰鲜艳；默认 `2` 适中） |
 | `events_enabled` | `true` / `false` | 是否启用「记事」插件（关闭时不加载插件 DLL；发信号、重载配置或重启后热切换） |
 | `chime` | 见下 | 整点报时与提醒音色（宿主独立维护，插件关闭也生效） |
 | `default_time` | `"HH:MM"` 或 `null` | 新建未填具体时间的事项默认提醒时刻；`null` 按 `"09:00"`（设置界面不单独展示） |

@@ -14,6 +14,7 @@ use crate::update::UpdateUi;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StTab {
     General,
+    Skin,
     Features,
     About,
 }
@@ -212,6 +213,7 @@ pub fn panel_height(p: &Painter, st: &Settings, ui: &Ui) -> f32 {
     };
     let content_h = match st.tab {
         StTab::General => general_content_h(p, st, ui, col_w),
+        StTab::Skin => skin_content_h(ui, col_w),
         StTab::Features => features_content_h(p, st, ui, col_w),
         StTab::About => about_content_h(ui),
     };
@@ -262,17 +264,8 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
     let pw = ui.panel_w();
     let ph = crate::ui::panel_height(p, ui);
     ui.add_hot(Hot::SettingsBg, 0.0, 0.0, pw, ph);
-    // 面板底色（覆盖整个主面板）
-    p.fill_rrect_linear(
-        s,
-        0.0,
-        0.0,
-        pw,
-        ph,
-        0.0,
-        180.0,
-        &[(0.0, pal().panel_top), (1.0, pal().panel_bottom)],
-    );
+    // 面板底色（与主面板同源：支持预设皮肤渐变与自定义图片皮肤背景，换肤即时预览）
+    crate::ui::draw_panel_backdrop(p, s, pw, ph);
 
     let land = ui.landscape;
     let col_w = if land {
@@ -286,6 +279,7 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
     let view_h = (ph - HDR_H).max(1.0);
     let content_h = match st.tab {
         StTab::General => general_content_h(p, st, ui, col_w),
+        StTab::Skin => skin_content_h(ui, col_w),
         StTab::Features => features_content_h(p, st, ui, col_w),
         StTab::About => about_content_h(ui),
     };
@@ -336,6 +330,20 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
                 } else {
                     with_col(s, &tf0, ui, col1_x, y0, || draw_about_left(p, s, col_w, 399.5));
                     with_col(s, &tf0, ui, col1_x, y0, || draw_about_right(p, s, ui, col_w, 207.5, 422.0));
+                }
+            }
+            StTab::Skin => {
+                if land {
+                    with_col(s, &tf0, ui, col1_x, y0, || {
+                        draw_skin_presets(p, s, ui, col_w, 0.0);
+                    });
+                    with_col(s, &tf0, ui, col2_x, y0, || draw_skin_custom_card(p, s, ui, col_w, LABEL_TOP));
+                } else {
+                    with_col(s, &tf0, ui, col1_x, y0, || {
+                        draw_skin_presets(p, s, ui, col_w, 0.0);
+                        let y_custom = skin_presets_h();
+                        draw_skin_custom_card(p, s, ui, col_w, y_custom);
+                    });
                 }
             }
             StTab::Features => {
@@ -407,7 +415,7 @@ fn draw_header(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
 
     // 标签页
     let t_tab = Ts::new(12.5, W_SEMI, 0.0);
-    let tabs = [("常规设置", StTab::General), ("功能", StTab::Features), ("关于", StTab::About)];
+    let tabs = [("常规设置", StTab::General), ("皮肤", StTab::Skin), ("功能", StTab::Features), ("关于", StTab::About)];
     let mut tx = 16.0f32;
     for (label, tab) in tabs {
         let tw = p.text_width(&t_tab, label);
@@ -662,6 +670,177 @@ fn draw_help_bubble(p: &Painter, s: &DrawingSession, ui: &Ui, y_off: f32) {
 // ---------------------------------------------------------------------------
 // 常规设置：通用（开机自启 / 外观 / 布局）
 // ---------------------------------------------------------------------------
+
+const SKIN_CARD_H: f32 = 78.0;
+const SKIN_CARD_GAP: f32 = 10.0;
+const SKIN_CUSTOM_CARD_H: f32 = 152.0;
+
+fn skin_presets_h() -> f32 {
+    // 小标题 + 2 行 3 列色卡 + 与下方自定义卡的间距
+    38.0 + SKIN_CARD_H * 2.0 + SKIN_CARD_GAP + 14.0
+}
+
+fn skin_content_h(ui: &Ui, _col_w: f32) -> f32 {
+    if ui.landscape {
+        let left_end = 38.0 + SKIN_CARD_H * 2.0 + SKIN_CARD_GAP;
+        let right_end = LABEL_TOP + SKIN_CUSTOM_CARD_H;
+        left_end.max(right_end) + 12.0
+    } else {
+        skin_presets_h() + SKIN_CUSTOM_CARD_H + 6.0
+    }
+}
+
+fn draw_skin_presets(p: &Painter, s: &DrawingSession, ui: &Ui, col_w: f32, y0: f32) {
+    let t_label = Ts::new(11.5, W_NORMAL, 0.0).ls(0.4);
+    p.text(s, 0.0, y0 + LABEL_TOP, "主题皮肤", &t_label, pal().text3);
+
+    let gap = SKIN_CARD_GAP;
+    let cw = (col_w - gap * 2.0) / 3.0;
+    let ch_card = SKIN_CARD_H;
+    let t_name = Ts::new(11.5, W_SEMI, 0.0);
+
+    for i in 0..6usize {
+        let col = i % 3;
+        let row = i / 3;
+        let cx = col as f32 * (cw + gap);
+        let cy = y0 + 38.0 + row as f32 * (ch_card + gap);
+        let selected = if i < 5 {
+            !is_custom_skin() && palette_skin_index() == i
+        } else {
+            is_custom_skin()
+        };
+        ui.add_hot(Hot::StSkin(i as u8), cx, cy, cw, ch_card);
+        let hv = ui.ham(Hot::StSkin(i as u8));
+        p.fill_rrect(s, cx, cy, cw, ch_card, 10.0, pal().surface);
+        let border = if selected {
+            pal().accent
+        } else {
+            mix(pal().line(0.08), pal().accent_text, hv * 0.5)
+        };
+        p.inset_border(s, cx, cy, cw, ch_card, 10.0, border, if selected { 2.0 } else { 1.0 });
+
+        let (px, py, pw, ph) = (cx + 6.0, cy + 6.0, cw - 12.0, 42.0);
+        if i < 5 {
+            let pp = preset_palette(i);
+            p.fill_rrect_linear(s, px, py, pw, ph, 6.0, 180.0, &[(0.0, pp.panel_top), (1.0, pp.panel_bottom)]);
+            // 模拟三个日历格（其中今日格用该皮肤强调色），直观展示皮肤调性
+            p.fill_rrect(s, px + 7.0, py + 21.0, 12.0, 13.0, 3.0, pp.accent);
+            p.fill_rrect(s, px + 23.0, py + 21.0, 12.0, 13.0, 3.0, pp.line(0.10));
+            p.fill_rrect(s, px + 39.0, py + 21.0, 12.0, 13.0, 3.0, pp.line(0.10));
+            p.fill_ellipse(s, px + pw - 14.0, py + 12.0, 3.5, 3.5, pp.accent);
+        } else {
+            let mut drew_thumb = false;
+            if let Some(bmp) = crate::ui::custom_skin_bitmap(s) {
+                let bw = bmp.width();
+                let bh = bmp.height();
+                if bw > 0.5 && bh > 0.5 {
+                    let sc = (pw / bw).max(ph / bh);
+                    let (dw, dh) = (bw * sc, bh * sc);
+                    let dest = Rect::from_xywh(px + (pw - dw) / 2.0, py + (ph - dh) / 2.0, dw, dh);
+                    let clip = Rect::from_xywh(px, py, pw, ph);
+                    s.with_clip(&clip, || s.draw_bitmap(&bmp, &dest, 1.0));
+                    drew_thumb = true;
+                }
+            }
+            if !drew_thumb {
+                p.fill_rrect_linear(s, px, py, pw, ph, 6.0, 180.0, &[
+                    (0.0, rgba(0xf7, 0xee, 0xe2, 1.0)),
+                    (1.0, rgba(0xe8, 0xd8, 0xc2, 1.0)),
+                ]);
+            }
+            // 右上角小角标「图」提示自定义类型（选中时改为勾选圆点）
+            p.fill_ellipse(s, px + pw - 11.0, py + 11.0, 7.0, 7.0, pal().accent);
+            if selected {
+                p.text_center(s, px + pw - 11.0, py + 4.2, "✓", &Ts::new(9.0, W_BOLD, 0.0), WHITE);
+            }
+        }
+
+        let label = if i < 5 { SKIN_PRESETS[i].1 } else { "自定义图片" };
+        p.text_center(s, cx + cw / 2.0, cy + 54.0, label, &t_name, if selected { pal().accent_text } else { pal().text });
+    }
+}
+
+fn draw_skin_custom_card(p: &Painter, s: &DrawingSession, ui: &Ui, col_w: f32, y0: f32) {
+    let y = y0;
+    p.fill_rrect(s, 0.0, y, col_w, SKIN_CUSTOM_CARD_H, 10.0, pal().surface);
+    p.inset_border(s, 0.0, y, col_w, SKIN_CUSTOM_CARD_H, 10.0, pal().line(0.06), 1.0);
+
+    let t_title = Ts::new(13.0, W_SEMI, 0.0);
+    let t_desc = Ts::new(11.0, W_NORMAL, 0.0);
+    p.text(s, 14.0, y + 14.0, "自定义皮肤图片", &t_title, pal().text);
+
+    // 上传按钮
+    let (uw, uh) = (88.0f32, 28.0f32);
+    let ux = col_w - 12.0 - uw;
+    let uy = y + 10.0;
+    ui.add_hot(Hot::StSkinUpload, ux, uy, uw, uh);
+    let uhv = ui.ham(Hot::StSkinUpload);
+    p.fill_rrect(s, ux, uy, uw, uh, uh / 2.0, mix(pal().accent, pal().accent_hover, uhv));
+    p.text_center(s, ux + uw / 2.0, uy + (uh - p.text_height(&Ts::new(11.5, W_SEMI, 0.0))) / 2.0, "上传图片…", &Ts::new(11.5, W_SEMI, 0.0), WHITE);
+
+    // 当前图片状态 / 文件名（优先展示上传错误提示，并对超长文本做省略号截断防止溢出卡片）
+    let max_tw = col_w - 28.0;
+    let fit = |txt: &str| -> String {
+        if p.text_width(&t_desc, txt) <= max_tw {
+            return txt.to_string();
+        }
+        let mut out = String::new();
+        for ch in txt.chars() {
+            let cand = format!("{out}{ch}…");
+            if p.text_width(&t_desc, &cand) > max_tw {
+                break;
+            }
+            out.push(ch);
+        }
+        format!("{out}…")
+    };
+    if let Some(err) = &ui.skin_err {
+        let txt = fit(&format!("上传未成功：{err}（窗口会保持打开，可重新选择）"));
+        p.text(s, 14.0, y + 46.0, &txt, &t_desc, pal().rest);
+    } else {
+        match custom_skin_file() {
+            Some(path) => {
+                let fname = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+                let loaded = crate::ui::custom_skin_bitmap(s).is_some();
+                let (txt, col) = if loaded {
+                    (format!("当前图片：{fname}"), pal().text2)
+                } else {
+                    (format!("图片读取失败（可能损坏或编码不支持）：{fname}"), pal().rest)
+                };
+                p.text(s, 14.0, y + 46.0, &fit(&txt), &t_desc, col);
+            }
+            None => {
+                p.text(s, 14.0, y + 46.0, "支持 PNG / JPG / BMP / WebP 等格式，图片会复制到数据目录", &t_desc, pal().text3);
+            }
+        }
+    }
+
+    // 图片浓度档位（数值越大图片越清晰，底衬越薄）
+    p.text(s, 14.0, y + 76.0, "背景图浓度（越高越鲜艳，越低文字越醒目）", &t_desc, pal().text3);
+    let cur_lv = crate::ui::skin_level() as usize;
+    let bw_total = col_w - 28.0;
+    let gap = 6.0f32;
+    let bw = (bw_total - gap * 4.0) / 5.0;
+    let by = y + 98.0;
+    let bh = 28.0f32;
+    let t_lv = Ts::new(11.0, W_SEMI, 0.0);
+    for i in 0..5usize {
+        let bx = 14.0 + i as f32 * (bw + gap);
+        ui.add_hot(Hot::StSkinLevel(i as u8), bx, by, bw, bh);
+        let on = cur_lv == i;
+        let hv = ui.ham(Hot::StSkinLevel(i as u8));
+        let bg = if on {
+            pal().accent_soft
+        } else {
+            mix(pal().chip_bg, pal().hover(0.06), hv)
+        };
+        p.fill_rrect(s, bx, by, bw, bh, 7.0, bg);
+        p.inset_border(s, bx, by, bw, bh, 7.0, if on { pal().accent_border_strong } else { pal().line(0.05) }, 1.0);
+        let txt = SKIN_LEVEL_LABELS[i];
+        let tw = p.text_width(&t_lv, txt);
+        p.text(s, bx + (bw - tw) / 2.0, by + (bh - p.text_height(&t_lv)) / 2.0, txt, &t_lv, if on { pal().accent_text } else { pal().text2 });
+    }
+}
 
 fn draw_general_label(p: &Painter, s: &DrawingSession, y: f32) {
     let t_label = Ts::new(11.5, W_NORMAL, 0.0).ls(0.4);
@@ -1208,7 +1387,7 @@ fn draw_feature_pick(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, ki
     let pw = ui.panel_w();
     let ph = crate::ui::panel_height(p, ui);
     ui.add_hot(Hot::StPickMask, 0.0, 0.0, pw, ph);
-    p.fill_rect(s, 0.0, 0.0, pw, ph, rgba(10, 18, 30, 0.36));
+    p.fill_rrect(s, 0.0, 0.0, pw, ph, crate::ui::PANEL_CORNER_R, rgba(10, 18, 30, 0.36));
 
     let (w, h) = (304.0, 226.0);
     let x = ((pw - w) / 2.0).max(8.0);
@@ -1279,7 +1458,7 @@ fn draw_del_confirm(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
     let pw = ui.panel_w();
     let ph = crate::ui::panel_height(p, ui);
     ui.add_hot(Hot::StDelMask, 0.0, 0.0, pw, ph);
-    p.fill_rect(s, 0.0, 0.0, pw, ph, rgba(10, 18, 30, 0.36));
+    p.fill_rrect(s, 0.0, 0.0, pw, ph, crate::ui::PANEL_CORNER_R, rgba(10, 18, 30, 0.36));
 
     let w = 300.0f32;
     let h = 158.0f32;
@@ -1330,17 +1509,159 @@ fn draw_del_confirm(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
 // 关于页
 // ---------------------------------------------------------------------------
 
+// 与 zhishi-calendar/assets/logo.svg 同源的矢量字形（G3 知中藏时），坐标已按 512 viewBox 预变换。
+static ABOUT_LOGO_PAPER: icons::Icon = icons::Icon {
+    vb: 512.0,
+    shapes: &[
+        icons::Shape { fill: Some(0xFFFBF5E8u32), stroke: None, width: 0.0, round_cap: false, round_join: false, opacity: 1.0, cmds: &[
+            icons::Cmd { op: 0, v: [138.000, 88.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [374.000, 88.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [394.987, 88.000, 412.000, 105.013, 412.000, 126.000] },
+            icons::Cmd { op: 1, v: [412.000, 384.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [368.000, 428.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [138.000, 428.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [117.013, 428.000, 100.000, 410.987, 100.000, 390.000] },
+            icons::Cmd { op: 1, v: [100.000, 126.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [100.000, 105.013, 117.013, 88.000, 138.000, 88.000] },
+            icons::Cmd { op: 3, v: [0.000, 0.000, 0.000, 0.000, 0.000, 0.000] },
+        ] },
+        icons::Shape { fill: Some(0xFFE7DAC0u32), stroke: None, width: 0.0, round_cap: false, round_join: false, opacity: 1.0, cmds: &[
+            icons::Cmd { op: 0, v: [412.000, 382.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [384.000, 382.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [374.059, 382.000, 366.000, 390.059, 366.000, 400.000] },
+            icons::Cmd { op: 1, v: [366.000, 428.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 3, v: [0.000, 0.000, 0.000, 0.000, 0.000, 0.000] },
+        ] },
+        icons::Shape { fill: Some(0xFFF1E6CFu32), stroke: None, width: 0.0, round_cap: false, round_join: false, opacity: 1.0, cmds: &[
+            icons::Cmd { op: 0, v: [366.000, 428.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [366.000, 400.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [366.000, 384.536, 378.536, 382.000, 394.000, 382.000] },
+            icons::Cmd { op: 1, v: [412.000, 382.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 3, v: [0.000, 0.000, 0.000, 0.000, 0.000, 0.000] },
+        ] },
+    ],
+};
+static ABOUT_LOGO_ZHI_SHI: icons::Icon = icons::Icon {
+    vb: 512.0,
+    shapes: &[
+        icons::Shape { fill: Some(0xFFD83522u32), stroke: None, width: 0.0, round_cap: false, round_join: false, opacity: 1.0, cmds: &[
+            icons::Cmd { op: 0, v: [123.090, 409.340, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [132.000, 401.800, 140.050, 392.720, 147.230, 382.100] },
+            icons::Cmd { op: 2, v: [154.430, 371.480, 160.430, 360.520, 165.230, 349.220] },
+            icons::Cmd { op: 2, v: [170.020, 337.900, 173.110, 326.770, 174.470, 315.820] },
+            icons::Cmd { op: 2, v: [149.130, 315.820, 130.960, 316.160, 120.000, 316.840] },
+            icons::Cmd { op: 1, v: [120.000, 297.310, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [130.270, 297.990, 149.470, 298.330, 177.550, 298.330] },
+            icons::Cmd { op: 2, v: [179.610, 283.950, 180.640, 266.490, 180.640, 245.920] },
+            icons::Cmd { op: 1, v: [157.000, 245.920, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [153.570, 255.510, 148.440, 266.830, 141.590, 279.840] },
+            icons::Cmd { op: 2, v: [134.050, 277.790, 127.200, 276.080, 121.030, 274.710] },
+            icons::Cmd { op: 2, v: [125.830, 267.850, 130.620, 258.780, 135.420, 247.460] },
+            icons::Cmd { op: 2, v: [140.220, 236.160, 144.150, 225.190, 147.230, 214.580] },
+            icons::Cmd { op: 2, v: [150.320, 203.960, 152.550, 194.540, 153.910, 186.320] },
+            icons::Cmd { op: 2, v: [160.770, 188.370, 168.650, 190.080, 177.550, 191.450] },
+            icons::Cmd { op: 2, v: [174.130, 196.250, 171.380, 201.740, 169.330, 207.890] },
+            icons::Cmd { op: 2, v: [167.280, 214.060, 164.880, 220.920, 162.140, 228.450] },
+            icons::Cmd { op: 2, v: [201.190, 228.450, 225.520, 228.110, 235.110, 227.430] },
+            icons::Cmd { op: 1, v: [235.110, 245.920, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [200.170, 245.920, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [200.170, 261.000, 199.480, 278.470, 198.110, 298.330] },
+            icons::Cmd { op: 2, v: [214.560, 298.330, 228.940, 297.990, 241.280, 297.310] },
+            icons::Cmd { op: 1, v: [241.280, 316.840, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [228.940, 316.160, 213.520, 315.820, 195.020, 315.820] },
+            icons::Cmd { op: 2, v: [194.340, 323.340, 192.970, 330.540, 190.920, 337.390] },
+            icons::Cmd { op: 2, v: [197.090, 342.190, 203.930, 347.490, 211.470, 353.320] },
+            icons::Cmd { op: 2, v: [219.000, 359.150, 228.590, 368.910, 240.250, 382.620] },
+            icons::Cmd { op: 2, v: [235.450, 384.670, 229.980, 389.460, 223.810, 397.000] },
+            icons::Cmd { op: 2, v: [217.640, 386.720, 211.300, 378.330, 204.780, 371.820] },
+            icons::Cmd { op: 2, v: [198.290, 365.320, 191.600, 359.320, 184.750, 353.830] },
+            icons::Cmd { op: 2, v: [180.640, 364.790, 174.300, 376.450, 165.740, 388.770] },
+            icons::Cmd { op: 2, v: [157.180, 401.110, 148.440, 412.070, 139.540, 421.660] },
+            icons::Cmd { op: 2, v: [136.100, 417.560, 130.620, 413.440, 123.090, 409.340] },
+            icons::Cmd { op: 3, v: [0.000, 0.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 0, v: [245.920, 224.550, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [387.990, 224.550, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [387.990, 403.450, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [245.920, 403.450, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 3, v: [0.000, 0.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 0, v: [261.710, 242.960, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [261.710, 382.410, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [372.210, 382.410, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [372.210, 242.960, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 3, v: [0.000, 0.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 0, v: [304.770, 278.400, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [304.510, 287.540, 304.390, 298.590, 304.390, 311.550] },
+            icons::Cmd { op: 2, v: [304.390, 324.500, 304.510, 334.660, 304.770, 342.030] },
+            icons::Cmd { op: 1, v: [296.760, 342.030, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [296.760, 334.790, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [281.520, 334.790, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [281.520, 347.360, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [273.520, 347.360, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [273.770, 335.670, 273.900, 323.990, 273.900, 312.310] },
+            icons::Cmd { op: 2, v: [273.900, 300.370, 273.770, 289.060, 273.520, 278.400] },
+            icons::Cmd { op: 3, v: [0.000, 0.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 0, v: [340.580, 289.820, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [340.580, 282.210, 340.450, 275.100, 340.200, 268.490] },
+            icons::Cmd { op: 1, v: [348.580, 268.490, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [348.330, 275.100, 348.200, 282.210, 348.200, 289.820] },
+            icons::Cmd { op: 2, v: [352.010, 289.820, 356.070, 289.700, 360.390, 289.440] },
+            icons::Cmd { op: 1, v: [360.390, 296.690, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [356.070, 296.430, 352.010, 296.310, 348.200, 296.310] },
+            icons::Cmd { op: 1, v: [348.200, 347.360, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [348.200, 351.170, 346.670, 353.580, 343.630, 354.600] },
+            icons::Cmd { op: 2, v: [340.580, 355.610, 336.640, 356.380, 331.820, 356.880] },
+            icons::Cmd { op: 2, v: [331.820, 353.830, 330.420, 350.910, 327.620, 348.120] },
+            icons::Cmd { op: 2, v: [332.450, 348.630, 335.820, 348.760, 337.720, 348.500] },
+            icons::Cmd { op: 2, v: [339.630, 348.250, 340.580, 346.600, 340.580, 343.550] },
+            icons::Cmd { op: 1, v: [340.580, 296.310, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [327.880, 296.310, 317.210, 296.430, 308.580, 296.690] },
+            icons::Cmd { op: 1, v: [308.580, 289.440, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [316.710, 289.700, 327.370, 289.820, 340.580, 289.820] },
+            icons::Cmd { op: 3, v: [0.000, 0.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 0, v: [296.760, 328.310, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [296.760, 309.260, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [281.520, 309.260, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [281.520, 328.310, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 3, v: [0.000, 0.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 0, v: [296.760, 302.780, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [296.760, 284.870, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [281.520, 284.870, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 1, v: [281.520, 302.780, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 3, v: [0.000, 0.000, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 0, v: [320.390, 306.590, 0.000, 0.000, 0.000, 0.000] },
+            icons::Cmd { op: 2, v: [323.690, 311.930, 326.860, 317.640, 329.910, 323.740] },
+            icons::Cmd { op: 2, v: [327.370, 324.500, 324.700, 325.640, 321.910, 327.170] },
+            icons::Cmd { op: 2, v: [319.880, 321.070, 316.960, 315.360, 313.150, 310.020] },
+            icons::Cmd { op: 2, v: [315.430, 309.010, 317.850, 307.860, 320.390, 306.590] },
+            icons::Cmd { op: 3, v: [0.000, 0.000, 0.000, 0.000, 0.000, 0.000] },
+        ] },
+    ],
+};
 fn draw_about_left(p: &Painter, s: &DrawingSession, col_w: f32, foot_y: f32) {
     let cx = col_w / 2.0;
     // Hero：Logo + 名称 + 版本
     let lx = cx - 28.0;
     let ly = 22.0;
-    p.shadow_rrect(s, lx, ly, 56.0, 56.0, 15.0, 10.0, 7.0, rgba(0, 103, 192, 0.5));
-    p.fill_rrect_linear(s, lx, ly, 56.0, 56.0, 15.0, 135.0, &[(0.0, pal().about_logo_a), (1.0, pal().about_logo_b)]);
-    let t_logo = Ts::new(27.0, W_BOLD, 0.0).fam("STKaiti");
-    let lw = p.text_width(&t_logo, "知");
-    let lh = p.text_height(&t_logo);
-    p.text(s, lx + (56.0 - lw) / 2.0 - 0.5, ly + (56.0 - lh) / 2.0 - 2.5, "知", &t_logo, WHITE);
+    // 与 assets/logo.svg 完全同源的矢量构图：图标红底在 512 画布中占 28..484，放大到 62 画布使红底视觉宽约 55px
+    let k = 62.0 / 512.0;
+    let ox = lx - 3.0;
+    let oy = ly - 3.0;
+    let paper = rgba(251, 245, 232, 1.0);
+    let seal_red = rgba(216, 53, 34, 1.0);
+    p.shadow_rrect(s, ox + 28.0 * k, oy + 28.0 * k, 456.0 * k, 456.0 * k, 112.0 * k, 3.5, 2.0, rgba(109, 17, 7, 0.22));
+    p.fill_rrect_linear(s, ox + 28.0 * k, oy + 28.0 * k, 456.0 * k, 456.0 * k, 112.0 * k, 135.0, &[(0.0, pal().about_logo_a), (1.0, pal().about_logo_b)]);
+    p.stroke_rrect(s, ox + 30.0 * k, oy + 30.0 * k, 452.0 * k, 452.0 * k, 110.0 * k, rgba(255, 255, 255, 0.22), 4.0 * k);
+    p.icon(s, &ABOUT_LOGO_PAPER, ox, oy, 62.0, paper);
+    p.fill_ellipse(s, ox + 187.4 * k, oy + 128.0 * k, 14.0 * k, 14.0 * k, seal_red);
+    p.fill_ellipse(s, ox + 324.6 * k, oy + 128.0 * k, 14.0 * k, 14.0 * k, seal_red);
+    // 撕线虚线（等比复刻 SVG 中 stroke-width 5 / dasharray 10 12 的撕线）
+    let mut dx = 138.0_f32;
+    while dx < 374.0 {
+        let dw = 10.0_f32.min(374.0 - dx);
+        p.fill_rect(s, ox + dx * k, oy + (170.0 - 2.5) * k, dw * k, 5.0 * k, rgba(226, 214, 190, 1.0));
+        dx += 22.0;
+    }
+    p.icon(s, &ABOUT_LOGO_ZHI_SHI, ox, oy, 62.0, seal_red);
 
     let t_name = Ts::new(17.0, W_BOLD, 0.0).ls(1.5);
     p.text_center(s, cx, 88.5, "知时日历", &t_name, pal().text);

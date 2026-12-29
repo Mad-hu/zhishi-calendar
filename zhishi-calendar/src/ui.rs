@@ -16,6 +16,8 @@ use crate::update::UpdateUi;
 use crate::ui_wx::{self, WxTab};
 use crate::wx::{self, WxData};
 
+/// 主窗口透明圆角半径（背景、外框、弹窗遮罩与命中测试共用同一半径）
+pub const PANEL_CORNER_R: f32 = 10.0;
 pub const PANEL_W: f32 = 372.0;
 pub const PANEL_H: f32 = 668.0;
 /// 左右布局面板宽度（屏幕高度不足时启用：左列时间+黄历，右列日历）
@@ -109,6 +111,8 @@ pub struct Ui {
     pub picker: Option<Picker>,
     /// 设置覆盖层
     pub settings: Option<Settings>,
+    /// 自定义皮肤图片上传/读取失败的提示信息（显示在皮肤页自定义卡片中）
+    pub skin_err: Option<String>,
     /// 天气详情弹窗
     pub wxw: Option<WxModal>,
 
@@ -196,6 +200,7 @@ impl Ui {
             hover_wx: false,
             picker: None,
             settings: None,
+            skin_err: None,
             wxw: None,
             now: 0.0,
             pointer: (-1.0, -1.0),
@@ -460,7 +465,7 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
             };
             // 遮罩 fadeIn .16s
             p.set_alpha(pm);
-            p.fill_rect(s, 0.0, 0.0, pw, ph, rgba(10, 18, 30, 0.42));
+            p.fill_rrect(s, 0.0, 0.0, pw, ph, PANEL_CORNER_R, rgba(10, 18, 30, 0.42));
             p.set_alpha(1.0);
             ui.add_hot(Hot::WxwMask, 0.0, 0.0, pw, ph);
 
@@ -477,6 +482,11 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
             p.set_alpha(1.0);
         }
     }
+
+    // 最外层清晰外轮廓：不随设置页/弹窗遮罩消失，保证窗口在相似壁纸上边界分明
+    s.set_transform(&base);
+    p.set_alpha(1.0);
+    draw_window_border(p, s, pw, ph);
 }
 
 pub fn picker_h(kind: PickerKind) -> f32 {
@@ -495,34 +505,233 @@ fn draw_section(ui: &Ui, s: &DrawingSession, base: &Matrix3x2, dx: f32, dy: f32,
     s.set_transform(base);
 }
 
+thread_local! {
+    /// 自定义皮肤位图缓存：(皮肤 epoch, 文件路径, 已加载位图)；切换皮肤/重传图片时 epoch 变化自动重载。
+    static SKIN_BMP_CACHE: RefCell<(u64, Option<std::path::PathBuf>, Option<windows_canvas::Bitmap>)> =
+        const { RefCell::new((0, None, None)) };
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoInitializeEx(pvreserved: *mut std::ffi::c_void, dwcoinit: u32) -> i32;
+}
+
+pub fn ensure_thread_com() {
+    thread_local! {
+        static COM_READY: std::sync::Once = const { std::sync::Once::new() };
+    }
+    COM_READY.with(|o| o.call_once(|| unsafe {
+        // COINIT_APARTMENTTHREADED = 0x2（WIC 与系统对话框均兼容 STA）；
+        // 若线程已以 MTA 初始化会返回 RPC_E_CHANGED_MODE(0x80010106)，此时 COM 同样已就绪可用。
+        let _ = CoInitializeEx(std::ptr::null_mut(), 0x2);
+    }));
+}
+
+/// 获取当前自定义皮肤位图（带缓存；文件不存在或解码失败返回 None，调用方回退纯色背景）。
+pub fn custom_skin_bitmap(s: &DrawingSession) -> Option<windows_canvas::Bitmap> {
+    let epoch = skin_epoch();
+    let path = custom_skin_file()?;
+    if !path.is_file() {
+        return None;
+    }
+    ensure_thread_com();
+    SKIN_BMP_CACHE.with(|c| {
+        let mut cur = c.borrow_mut();
+        if cur.0 != epoch || cur.1.as_ref() != Some(&path) {
+            cur.0 = epoch;
+            cur.1 = Some(path.clone());
+            cur.2 = s.load_bitmap(&path).ok();
+        }
+        cur.2.clone()
+    })
+}
+
+thread_local! {
+    static SKIN_LEVEL_CELL: std::cell::Cell<u8> = const { std::cell::Cell::new(2) };
+}
+
+/// 主动释放当前线程缓存的自定义皮肤位图（在渲染目标销毁后、进程/TLS 析构前调用，保证 COM 对象在有效上下文释放）。
+pub fn clear_skin_bitmap_cache() {
+    SKIN_BMP_CACHE.with(|c| {
+        let mut cur = c.borrow_mut();
+        cur.2 = None;
+        cur.1 = None;
+    });
+    SKIN_BG_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// 当前图片浓度档位（由宿主在启动 / 切换 / 重载配置时写入）。
+pub fn set_skin_level(lv: u8) {
+    SKIN_LEVEL_CELL.with(|c| c.set(lv.min(4)));
+}
+
+pub fn skin_level() -> u8 {
+    SKIN_LEVEL_CELL.with(|c| c.get())
+}
+
+thread_local! {
+    /// 多尺寸缓存：主面板与记事窗口宽高不同，避免两者同屏时互相顶掉缓存反复重绘位图
+    static SKIN_BG_CACHE: RefCell<Vec<(u64, std::path::PathBuf, f32, f32, windows_canvas::Bitmap)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// 预渲染自定义皮肤 cover 底图到面板尺寸，并在 CPU 侧给四角做抗锯齿圆角 alpha 遮罩（预乘 BGRA），
+/// 使自定义图片背景也能精确贴合窗口圆角，四角外保持 alpha=0 真透明。
+fn custom_skin_backdrop_bitmap(p: &Painter, s: &DrawingSession, w: f32, h: f32) -> Option<windows_canvas::Bitmap> {
+    let epoch = skin_epoch();
+    let path = custom_skin_file()?;
+    if !path.is_file() {
+        return None;
+    }
+    ensure_thread_com();
+    SKIN_BG_CACHE.with(|c| {
+        let mut all = c.borrow_mut();
+        all.retain(|e| e.0 == epoch);
+        let hit = all
+            .iter()
+            .find(|e| e.1 == path && (e.2 - w).abs() <= 0.01 && (e.3 - h).abs() <= 0.01)
+            .map(|e| e.4.clone());
+        if let Some(b) = hit {
+            return Some(b);
+        }
+        let bmp = (|| {
+            let src = s.load_bitmap(&path).ok()?;
+            let (bw, bh) = (src.width(), src.height());
+            if bw <= 0.5 || bh <= 0.5 {
+                return None;
+            }
+            let pw_px = w.round().max(1.0) as u32;
+            let ph_px = h.round().max(1.0) as u32;
+            let rt = p.device.create_render_target(pw_px, ph_px).ok()?;
+            let sc = (w / bw).max(h / bh);
+            let (dw, dh) = (bw * sc, bh * sc);
+            let dest = Rect::from_xywh((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+            rt.draw(|rs| {
+                rs.clear(ColorF::new(0.0, 0.0, 0.0, 0.0));
+                rs.draw_bitmap(&src, &dest, 1.0);
+                Ok(())
+            })
+            .ok()?;
+            let mut px = rt.read_pixels().ok()?;
+            drop(rt);
+            // 圆角盒 SDF 遮罩：仅对圆角矩形外的像素（四角扇形区）衰减 alpha
+            let (wf, hf, r) = (pw_px as f32, ph_px as f32, PANEL_CORNER_R);
+            let (cx, cy, hx, hy) = (wf * 0.5, hf * 0.5, wf * 0.5, hf * 0.5);
+            for y in 0..ph_px as usize {
+                for x in 0..pw_px as usize {
+                    let qx = ((x as f32 + 0.5) - cx).abs() - (hx - r);
+                    let qy = ((y as f32 + 0.5) - cy).abs() - (hy - r);
+                    if qx <= 0.0 && qy <= 0.0 {
+                        continue;
+                    }
+                    let ox = qx.max(0.0);
+                    let oy = qy.max(0.0);
+                    let d = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    let i = (y * pw_px as usize + x) * 4;
+                    for b in &mut px[i..i + 4] {
+                        *b = (*b as f32 * cov + 0.5) as u8;
+                    }
+                }
+            }
+            s.create_bitmap_with_alpha(&px, pw_px, ph_px, windows_canvas::AlphaMode::Premultiplied).ok()
+        })();
+        if let Some(b) = bmp {
+            if all.len() >= 4 {
+                all.remove(0);
+            }
+            all.push((epoch, path, w, h, b.clone()));
+            Some(b)
+        } else {
+            None
+        }
+    })
+}
+
+/// 主面板 / 设置覆盖层统一的背景绘制：预设皮肤渐变，或自定义图片 cover 铺满 + 半透明可读性底衬。
+/// 背景与外框统一使用 `PANEL_CORNER_R` 圆角，四角外部保持透明（由 DirectComposition 窗口呈现）。
+pub fn draw_panel_backdrop(p: &Painter, s: &DrawingSession, w: f32, h: f32) {
+    let mut drew_custom = false;
+    if is_custom_skin() {
+        if let Some(bmp) = custom_skin_backdrop_bitmap(p, s, w, h) {
+            s.draw_bitmap(&bmp, &Rect::from_xywh(0.0, 0.0, w, h), 1.0);
+            let lv = clamp_skin_level(Some(skin_level()));
+            let a = skin_overlay_alpha(lv, is_dark());
+            let veil = if is_dark() { rgba(22, 25, 32, a) } else { rgba(252, 252, 253, a) };
+            p.fill_rrect(s, 0.0, 0.0, w, h, PANEL_CORNER_R, veil);
+            drew_custom = true;
+        }
+    }
+    if !drew_custom {
+        p.fill_rrect_linear(
+            s,
+            0.0,
+            0.0,
+            w,
+            h,
+            PANEL_CORNER_R,
+            180.0,
+            &[(0.0, pal().panel_top), (1.0, pal().panel_bottom)],
+        );
+    }
+}
+
 fn draw_panel_bg(p: &Painter, s: &DrawingSession, w: f32, h: f32) {
-    p.fill_rrect_linear(
-        s,
-        0.0,
-        0.0,
-        w,
-        h,
-        0.0,
-        180.0,
-        &[(0.0, pal().panel_top), (1.0, pal().panel_bottom)],
-    );
+    draw_panel_backdrop(p, s, w, h);
+}
+
+/// 无边框透明圆角窗口的外轮廓：1px 圆角内描边（与背景圆角半径严格一致，四角外部 alpha=0）。
+pub fn draw_window_border(p: &Painter, s: &DrawingSession, w: f32, h: f32) {
+    let col = if is_dark() {
+        rgba(255, 255, 255, 0.28)
+    } else {
+        rgba(15, 23, 42, 0.24)
+    };
+    p.inset_border(s, 0.0, 0.0, w, h, PANEL_CORNER_R, col, 1.0);
+}
+
+/// 命中测试辅助：判断逻辑坐标 `(lx, ly)` 是否落在圆角面板的四角圆外透明区。
+pub fn outside_rounded_corners(lx: f32, ly: f32, w: f32, h: f32) -> bool {
+    let r = PANEL_CORNER_R;
+    let in_tl = lx < r && ly < r;
+    let in_tr = lx > w - r && ly < r;
+    let in_bl = lx < r && ly > h - r;
+    let in_br = lx > w - r && ly > h - r;
+    if !(in_tl || in_tr || in_bl || in_br) {
+        return false;
+    }
+    let cx = if lx < r { r } else { w - r };
+    let cy = if ly < r { r } else { h - r };
+    let dx = lx - cx;
+    let dy = ly - cy;
+    dx * dx + dy * dy > r * r
 }
 
 fn draw_titlebar(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32) {
-    // 空白标题栏可拖动（先登记，按钮后登记以覆盖；插件开启时腾出 ✎ 入口位置）
-    let drag_w = pw - 84.0 - if ui.events_on { 34.0 } else { 0.0 };
-    ui.add_hot(Hot::Titlebar, 14.0, 12.0, drag_w, 30.0);
     let gx = pw - 70.0;
     let cx = pw - 38.0;
+    let sx = gx - 34.0; // 快捷皮肤图标：固定在设置齿轮左侧
+    // 空白标题栏可拖动（先登记，按钮后登记以覆盖；右侧为 皮肤 / 记事 / 齿轮 / 关闭）
+    let leftmost_x = if ui.events_on { sx - 34.0 } else { sx };
+    let drag_w = (leftmost_x - 14.0).max(20.0);
+    ui.add_hot(Hot::Titlebar, 14.0, 12.0, drag_w, 30.0);
 
     let name = Ts::new(13.0, WEIGHT_BOLD, 0.0).ls(0.6);
     let nw = p.text(s, 18.0, 17.25, "知时日历", &name, pal().text);
     let ver = Ts::new(10.5, WEIGHT_NORMAL, 0.0).ls(0.2);
     p.text(s, 18.0 + nw + 6.0, 19.25, concat!("v", env!("CARGO_PKG_VERSION")), &ver, pal().text3);
 
-    // 记事入口（笔图标：仅在插件成功加载时显示，位于设置齿轮左侧）
+    // 快捷皮肤入口（调色盘图标：固定显示在设置齿轮左侧，点击直达设置·皮肤页）
+    ui.add_hot(Hot::SkinBtn, sx, 11.0, 32.0, 28.0);
+    let skh = ui.ham(Hot::SkinBtn);
+    if skh > 0.001 {
+        p.fill_rrect(s, sx, 11.0, 32.0, 28.0, 7.0, pal().hover(0.06 * skh));
+    }
+    p.icon(s, &icons::PALETTE, sx + 8.0, 11.0 + 6.0, 16.0, mix(pal().text2, pal().text, skh));
+
+    // 记事入口（笔图标：仅在插件成功加载时显示，位于皮肤图标左侧）
     if ui.events_on {
-        let px = gx - 34.0;
+        let px = sx - 34.0;
         ui.add_hot(Hot::EventsBtn, px, 11.0, 32.0, 28.0);
         let eh = ui.ham(Hot::EventsBtn);
         if eh > 0.001 {

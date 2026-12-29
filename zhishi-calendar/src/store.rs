@@ -43,6 +43,19 @@ pub struct SavedConfig {
     /// 系统托盘图标是否显示（默认 true；隐藏后仍可左键点任务栏时钟弹日历、右键时钟打开设置/退出）
     #[serde(default)]
     pub tray_icon: Option<bool>,
+    /// 皮肤："default"（经典，默认）| "vermilion" | "celadon" | "ink" | "lavender" | "custom"（自定义图片）
+    #[serde(default = "default_skin")]
+    pub skin: String,
+    /// 自定义皮肤图片路径（皮肤为 custom 时生效；上传时复制到数据目录 skins/ 下）
+    #[serde(default)]
+    pub skin_file: Option<String>,
+    /// 自定义图片浓度档位（0..4：淡雅/偏淡/适中/清晰/原图感，默认 2）
+    #[serde(default)]
+    pub skin_level: Option<u8>,
+}
+
+fn default_skin() -> String {
+    "default".into()
 }
 
 fn default_mode() -> String {
@@ -87,6 +100,9 @@ impl Default for SavedConfig {
             chime: crate::evui::ChimeCfg::default(),
             default_time: None,
             tray_icon: None,
+            skin: default_skin(),
+            skin_file: None,
+            skin_level: None,
         }
     }
 }
