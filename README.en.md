@@ -2,7 +2,7 @@
 
 # Zhishi Calendar (知时日历)
 
-A lightweight native Windows desktop calendar one click on the taskbar clock away: **lunar dates & solar terms · statutory holidays · Chinese almanac · live weather · todos & due reminders · hourly chime · custom skins** — with plain local JSON files your AI tools can read and edit. Brand mark "Zhi Zhong Cang Shi": a vermilion paper card hiding "时" (time) inside the character.
+A lightweight native Windows desktop calendar one click on the taskbar clock away: **lunar dates & solar terms · statutory holidays · Chinese almanac · live weather · todos & due reminders · hourly chime · custom skins** — and **you can just tell your AI to add todos, switch skins or change settings in one sentence**. Plain local JSON files your AI tools can read and edit. Brand mark "Zhi Zhong Cang Shi": a vermilion paper card hiding "时" (time) inside the character.
 
 **Windows 10 / 11 x64 · Rust native (a few MB) · No ads · No account · No telemetry · MIT**
 
@@ -10,6 +10,34 @@ A lightweight native Windows desktop calendar one click on the taskbar clock awa
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-blue)](https://github.com/Mad-hu/zhishi-calendar/releases)
 [![Language](https://img.shields.io/badge/language-Rust-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+## Let Your AI Manage Your Calendar in One Sentence
+
+No menus, no shortcuts to memorize — hand `skills/zhishi-calendar/` to Claude Code / Cursor / WorkBuddy and just talk:
+
+> **You**: Add a project meeting reminder every Monday at 2:30 PM with popup + sound, switch the skin to Vermilion, and enable the hourly chime from 8:00 to 22:00.
+>
+> **AI**: Done — Zhishi Calendar is updated:
+>
+> | Item | Details |
+> | --- | --- |
+> | New reminder | 项目周会 · starting 2026-12-28 · every Monday 14:30 · popup + sound |
+> | Appearance | Vermilion (`skin: "vermilion"`) |
+> | Hourly chime | On, 08:00–22:00, sound "wood" |
+>
+> Written to `notes.json` / `config.json` and a reload signal was broadcast — the change is live on your desktop right now.
+
+More natural-language examples:
+
+| You say | The AI does |
+| --- | --- |
+| "Add a yearly reminder for my mom's lunar birthday (2nd day of the 12th lunar month)" | Creates a lunar anniversary (`cal:"lunar"`, `repeat: yearly`) |
+| "What are my todos for tomorrow?" | Reads `notes.json` and lists due items and completion status |
+| "Mark today's todo as done" | Writes the `done` record; the calendar badge count drops instantly |
+| "Switch to dark theme + Ink skin, set the weather city to Chengdu" | Updates `config.json` and broadcasts reload — takes effect immediately |
+| "Chime from 9 to 18 only, using my custom audio" | Updates `chime` hours, sound preset and local audio path |
+
+**Why it works**: Zhishi Calendar keeps all settings and notes as local JSON and does **zero background polling**; after the AI edits files it fires a local window message (`ZhishiCalendarReload`), and running instances reload within milliseconds — no restart, no network, data never leaves your PC. See "Open Data for AI" below for the field schema and script reference.
 
 ## Feature Preview
 
@@ -69,7 +97,10 @@ Notes plugin loads on demand (unloaded from memory when off). Chime hours, built
 
 - **Plain JSON files**: `data\config.json` (settings) and `data\notes.json` (notes) sit next to the executable (UTF-8, deep-merged partial config updates; falls back to `%APPDATA%\ZhishiCalendar` if read-only — fresh portable copies never pull in old system data).
 - **Zero background file polling, three ways to apply**: edits made via the bundled script broadcast `ZhishiCalendarReload` so running instances reload immediately; manual file edits apply via the **Reload config / Reload notes** buttons, `zhishi-calendar.exe --reload` / `zhishi_notes.py notify`, or restarting the app. Corrupted JSON never crashes or wipes memory (backed up as `*.external.bak`).
-- **Hand it to your AI tool**: point Claude Code / Cursor / WorkBuddy to `skills\zhishi-calendar\` (self-contained `SKILL.md` plus `scripts\zhishi_notes.py`). Subcommands: `list` / `add` / `update` / `done` / `delete` / `config` / `path` / `validate` / `notify` (see `--help`; global `--no-notify` goes before the subcommand).
+- **Hand it to your AI tool**: point Claude Code / Cursor / WorkBuddy to `skills\zhishi-calendar\` (self-contained `SKILL.md` plus `scripts\zhishi_notes.py`, stdlib only, zero network). Subcommands: `list` / `add` / `update` / `done` / `delete` / `config` / `path` / `validate` / `notify` (see `--help`; global `--no-notify` goes before the subcommand). Natural examples: `add a weekly Monday 14:30 meeting reminder`, `lunar birthday on the 2nd day of the 12th lunar month every year`, `switch the skin to vermilion` — the agent picks the subcommand and broadcasts the reload itself.
+- **Settings via one line**: `python zhishi_notes.py config set skin=vermilion theme=dark chime.on=true chime.from=8 chime.to=22 chime.sound=wood` (dot notation for nested chime fields; supported keys: `mode` `city` `auto_start` `tray_icon` `theme` `layout` `events_enabled` `default_time` `skin` `skin_level` `chime.*`).
+
+> Note: the desktop app UI is Simplified Chinese (it is built for Chinese-reading users); the data files, script and this documentation are fully usable by any AI agent.
 
 ## Download & Install
 

@@ -2,7 +2,7 @@
 
 # 知时日历
 
-点击任务栏时钟即弹出的轻量桌面日历：**农历节气 · 法定节假日 · 黄历 · 实时天气 · 待办与到点提醒 · 整点报时 · 自定义皮肤**，数据完全开放给本机文件与 AI 工具。品牌 Logo「知中藏时」：朱砂方底记事纸卡，「口」中藏「时」。
+点击任务栏时钟即弹出的轻量桌面日历：**农历节气 · 法定节假日 · 黄历 · 实时天气 · 待办与到点提醒 · 整点报时 · 自定义皮肤**，还能**用一句话让 AI 直接帮你加待办、换皮肤、改设置**。数据完全开放给本机文件与 AI 工具。品牌 Logo「知中藏时」：朱砂方底记事纸卡，「口」中藏「时」。
 
 **Windows 10 / 11 x64 · Rust 原生轻量（几 MB） · 无广告 · 无账号 · 无统计 · MIT 开源**
 
@@ -10,6 +10,34 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-blue)](https://github.com/Mad-hu/zhishi-calendar/releases)
 [![Language](https://img.shields.io/badge/language-Rust-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+## 用一句话，让 AI 管你的日历
+
+不用翻菜单、不用记快捷键——把 `skills/zhishi-calendar/` 交给 Claude Code / Cursor / WorkBuddy 等 AI 工具，直接说人话就行：
+
+> **你**：帮我加个每周一 14:30 的项目周会提醒，弹窗加响铃，另外把皮肤换成朱砂红、整点报时开 8 点到 22 点。
+>
+> **AI**：好的，我已更新你的知时日历——
+>
+> | 事项 | 内容 |
+> | --- | --- |
+> | 新增提醒 | 项目周会 · 公历 2026-12-28 起 · 每周一 14:30 · 弹窗 + 响铃 |
+> | 外观皮肤 | 朱砂红（`skin: "vermilion"`） |
+> | 整点报时 | 开启 08:00–22:00，音色「木质轻敲」 |
+>
+> 已写入 `notes.json` / `config.json` 并通知正在运行的日历立即重载，现在就能在桌面上看到。
+
+更多自然语言示例：
+
+| 你说 | AI 做什么 |
+| --- | --- |
+| “帮我加个腊月初二的农历生日提醒，每年重复” | 农历纪念日 `cal:"lunar"` + `repeat: yearly`，每年自动提醒 |
+| “我明天有什么待办？” | 读取 `notes.json`，列出到期事项与完成状态 |
+| “把今天这个待办标成完成” | 写入 `done` 完成记录，日历徽标数字实时减一 |
+| “把日历换成深色 + 墨蓝皮肤，天气城市改成成都” | 改 `config.json` 并广播重载，立即生效 |
+| “把整点报时改成 9 点到 18 点，用自定义音频” | 更新 `chime` 时段、音色与本地音频路径 |
+
+**为什么能这么用**：知时日历把设置与记事都存成本地 JSON，程序**不做任何后台轮询**；AI 改完后发一条本地窗口消息（`ZhishiCalendarReload`），运行中的日历毫秒级重载，不重启、不联网、数据不出本机。详细字段与脚本用法见下方「AI 读写数据」。
 
 ## 功能预览
 
@@ -69,7 +97,8 @@
 
 - **普通 JSON 文件**：数据在程序目录旁 `data\` 下——`config.json` 存设置、`notes.json` 存记事（UTF-8、支持只写部分字段深合并；目录不可写时回退 `%APPDATA%\ZhishiCalendar`，全新便携包不会串入旧系统数据）。
 - **生效方式（0 后台轮询）**：用附带脚本读写后会自动发送系统广播 `ZhishiCalendarReload` 通知日历立即重载；手动改文件后可点界面上的「重载配置 / 重载待办数据」、运行 `zhishi-calendar.exe --reload` / `zhishi_notes.py notify`，或重启日历生效。配置写坏不崩溃、不覆盖，自动备份 `*.external.bak`。
-- **交给你的 AI 工具**：把 `skills\zhishi-calendar\` 目录交给 Claude Code / Cursor / WorkBuddy 等（里面是自包含的 `SKILL.md` 字段说明与 `scripts\zhishi_notes.py`）。脚本子命令：`list` / `add` / `update` / `done` / `delete` / `config` / `path` / `validate` / `notify`（参数用 `--help` 查看；`--no-notify` 放在子命令前可只写盘不发通知）。
+- **交给你的 AI 工具**：把 `skills\zhishi-calendar\` 目录交给 Claude Code / Cursor / WorkBuddy 等即可（上面「用一句话，让 AI 管你的日历」就是它）。里面是自包含的 `SKILL.md` 字段说明与 `scripts\zhishi_notes.py`（纯标准库、零联网）。脚本子命令：`list` / `add` / `update` / `done` / `delete` / `config` / `path` / `validate` / `notify`（参数用 `--help` 查看；`--no-notify` 放在子命令前可只写盘不发通知）。自然语言示例：`帮我加个每周一 14:30 的周会提醒` / `腊月初二生日每年提醒` / `把皮肤换成朱砂红`——AI 会自己选子命令并广播重载。
+- **也能这样改设置**：`python zhishi_notes.py config set skin=vermilion theme=dark chime.on=true chime.from=8 chime.to=22 chime.sound=wood`（点号写法改报时等嵌套字段；支持的键：`mode` `city` `auto_start` `tray_icon` `theme` `layout` `events_enabled` `default_time` `skin` `skin_level` `chime.*`）。
 
 ## 下载安装
 
