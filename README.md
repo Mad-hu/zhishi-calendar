@@ -99,6 +99,7 @@
 - **生效方式（0 后台轮询）**：用附带脚本读写后会自动发送系统广播 `ZhishiCalendarReload` 通知日历立即重载；手动改文件后可点界面上的「重载配置 / 重载待办数据」、运行 `zhishi-calendar.exe --reload` / `zhishi_notes.py notify`，或重启日历生效。配置写坏不崩溃、不覆盖，自动备份 `*.external.bak`。
 - **交给你的 AI 工具**：把 `skills\zhishi-calendar\` 目录交给 Claude Code / Cursor / WorkBuddy 等即可（上面「用一句话，让 AI 管你的日历」就是它）。里面是自包含的 `SKILL.md` 字段说明与 `scripts\zhishi_notes.py`（纯标准库、零联网）。脚本子命令：`list` / `add` / `update` / `done` / `delete` / `config` / `path` / `validate` / `notify`（参数用 `--help` 查看；`--no-notify` 放在子命令前可只写盘不发通知）。自然语言示例：`帮我加个每周一 14:30 的周会提醒` / `腊月初二生日每年提醒` / `把皮肤换成朱砂红`——AI 会自己选子命令并广播重载。
 - **也能这样改设置**：`python zhishi_notes.py config set skin=vermilion theme=dark chime.on=true chime.from=8 chime.to=22 chime.sound=wood`（点号写法改报时等嵌套字段；支持的键：`mode` `city` `auto_start` `tray_icon` `theme` `layout` `events_enabled` `default_time` `skin` `skin_level` `chime.*`）。
+- **Skill 市场**：本 Skill 也已免费上架 [Agensi（AI Agent Skill 市场）](https://www.agensi.io/skills/zhishi-calendar-chinese-calendar-reminders)，可直接在 Claude / Cursor 等接入的 AI 里搜索到；仓库内 `skills\` 版本始终保留，内容一致。
 
 ## 下载安装
 
