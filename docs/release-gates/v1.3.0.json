@@ -2,8 +2,8 @@
   "schema_version": 1,
   "tag": "v1.3.0",
   "version": "1.3.0",
-  "created_at": "2026-12-31T08:26:16+00:00",
-  "code_digest": "fdf9feb8226658c8c96be9836c7f78a669a29146e3efb5c5146fe2c67bab172f",
+  "created_at": "2026-12-31T09:02:48+00:00",
+  "code_digest": "13aa9f6c829a05b0e7d4b527f00072df2d601bc1c898667bddb43c8c17aa30ca",
   "digest_file_count": 55,
   "review": {
     "status": "passed",
@@ -22,17 +22,17 @@
       "tools/e2e_test.py CI 可诊断性：GitHub Actions 环境下把失败用例名与完整堆栈输出为 ::error 注解（check-run annotations 匿名可查），解决 CI 日志需鉴权无法读取的问题",
       "ui.rs/main.rs 短屏横版面板超高（CI 768 高屏幕暴露）：横版外观页内容高 879 逻辑像素超过可用工作区，窗口顶部被顶出屏幕（y=-167）致标题/标签页/外观模式按钮无法点击；panel_height 现按显示器可用工作区高度（-16）封顶并由设置页内部滚动承载，DPI 变化时同步更新上限；E2E 横版外观场景新增窗口必须落在工作区内的断言"
     ],
-    "reviewed_at": "2026-12-31T08:26:16+00:00"
+    "reviewed_at": "2026-12-31T09:02:48+00:00"
   },
   "e2e": {
     "status": "passed",
     "passed": 20,
     "failed": 0,
     "skipped": 0,
-    "duration_sec": 36.84,
+    "duration_sec": 39.41,
     "input_mode": "window_messages",
-    "report_sha256": "4fd89143ce74298101108430fa6e752d4f0b70e93681d47d22cf8fb43edfbf20",
-    "finished_at": "2026-12-31T16:26:01",
+    "report_sha256": "f65d3910edf26caf6f964851eed79ab621b7a010ed8b5b0009104e856241bada",
+    "finished_at": "2026-12-31T17:01:49",
     "cases": [
       "cold_start",
       "show_panel",
