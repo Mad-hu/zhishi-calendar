@@ -1,6 +1,7 @@
 //! 界面状态与绘制：主面板（标题栏 / 天气+时间 / 月历 / 黄历）按 index.html 的 CSS 1:1 还原。
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_canvas::{ColorF, DrawingSession, Matrix3x2, Rect, Vector2};
 use windows_text::FontWeight;
@@ -73,6 +74,55 @@ pub struct WxModal {
     pub spin: Option<f64>,
 }
 
+/// 外观页「颜色选择器」浮层状态（色相-明度方块 + 色相条 + 透明度条 + HEX / 透明度输入）。
+#[derive(Clone, Debug)]
+pub struct CpState {
+    /// 文字角色下标 0..5（见 theme::ROLE_IDS）
+    pub role: u8,
+    /// 色相 0..360
+    pub hue: f32,
+    /// 饱和度 / 明度 0..1
+    pub sat: f32,
+    pub val: f32,
+    /// 透明度 0..1
+    pub alpha: f32,
+    /// 正在拖拽的控件：0 无 / 1 色相-明度方块 / 2 色相条 / 3 透明度条
+    pub drag: u8,
+    /// 输入框焦点：0 无 / 1 HEX / 2 透明度数值
+    pub focus: u8,
+    /// 输入框编辑缓冲（聚焦时显示）
+    pub buf: String,
+    /// 控件几何（面板坐标）：[色块 (x,y,w,h), 色相条 (x,y,w,h), 透明度条 (x,y,w,h)]，绘制时刷新
+    pub tracks: std::cell::Cell<[(f32, f32, f32, f32); 3]>,
+    /// 浮层左上角（面板坐标），绘制时刷新
+    pub pos: std::cell::Cell<(f32, f32)>,
+}
+
+impl CpState {
+    /// 依据当前生效颜色为某角色打开选择器。
+    pub fn for_role(role: u8) -> Self {
+        let (c, _) = crate::theme::role_display(role as usize);
+        let (hue, sat, val, alpha) = c.to_hsva();
+        Self {
+            role,
+            hue,
+            sat,
+            val,
+            alpha,
+            drag: 0,
+            focus: 0,
+            buf: String::new(),
+            tracks: std::cell::Cell::new([(0.0, 0.0, 0.0, 0.0); 3]),
+            pos: std::cell::Cell::new((0.0, 0.0)),
+        }
+    }
+
+    /// 当前选择的颜色（HSV + 透明度 → RGBA）。
+    pub fn color(&self) -> crate::theme::RoleColor {
+        crate::theme::RoleColor::from_hsva(self.hue, self.sat, self.val, self.alpha)
+    }
+}
+
 /// 日历格子悬停气泡：当天事项摘要（由宿主向插件查询后填充）。
 #[derive(Clone, Debug)]
 pub struct EvTip {
@@ -129,6 +179,14 @@ pub struct Ui {
     pub wxc: Fade,
     pub down: Option<Hot>,
     pub dragging: bool,
+    /// 外观页滑块正在拖拽（0=文字大小 1=页面背景透明度 2=卡片透明度 3=背景图浓度）
+    pub style_drag: Option<u8>,
+    /// 外观页四个滑块轨道几何（面板坐标 x, width），绘制时刷新
+    pub style_tracks: std::cell::Cell<[(f32, f32); 4]>,
+    /// 外观页颜色选择器浮层状态（None = 未打开）
+    pub cp: Option<CpState>,
+    /// 「文字」角色色块在面板坐标中的矩形（绘制时刷新，供颜色选择器定位）
+    pub chip_rects: std::cell::Cell<[(f32, f32, f32, f32); crate::theme::ROLE_COUNT]>,
     /// 视图侧天气配置（由宿主/控制器同步）
     pub wx_mode: WxMode,
     pub city_name: String,
@@ -137,6 +195,8 @@ pub struct Ui {
     pub auto_start: bool,
     /// 是否显示系统托盘图标（与设置项同步）
     pub tray_icon: bool,
+    /// 液态玻璃特效开关（与设置项同步；开启后主面板卡片呈现磨砂玻璃质感）
+    pub glass: bool,
     /// 功能页「重载配置」按钮反馈提示的有效截止时间（`ui.now` 秒数）
     pub cfg_reload_flash_until: f64,
     /// 功能页「重载待办数据」按钮反馈提示的有效截止时间（`ui.now` 秒数）
@@ -214,11 +274,16 @@ impl Ui {
             wxc: Fade::new(),
             down: None,
             dragging: false,
+            style_drag: None,
+            style_tracks: std::cell::Cell::new([(0.0, 0.0); 4]),
+            cp: None,
+            chip_rects: std::cell::Cell::new([(0.0, 0.0, 0.0, 0.0); crate::theme::ROLE_COUNT]),
             wx_mode: WxMode::Auto,
             city_name: "北京".into(),
             geo_failed: false,
             auto_start: true,
             tray_icon: true,
+            glass: false,
             cfg_reload_flash_until: 0.0,
             notes_reload_flash_until: 0.0,
             events_on: false,
@@ -345,6 +410,8 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
     let base = s.transform();
     let pw = ui.panel_w();
     let ph = panel_height(p, ui);
+    // 液态玻璃全局上下文：当前帧面板尺寸与指针坐标（供整窗磨砂底 / 卡片玻璃表面取样与高光定位）
+    begin_glass_frame(pw, ph, ui.pointer);
 
     // 主面板入场 pop（.22s ease-out：opacity 0→1、translateY(8px)→0、scale .985→1）
     let pop_p = ui.pop.eased(ui.now);
@@ -360,23 +427,28 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
     }
     let cur = s.transform();
 
-    draw_panel_bg(p, s, pw, ph);
-    draw_titlebar(p, s, ui, pw);
-    draw_hero(p, s, ui);
-    if ui.landscape {
-        // 左右布局：右列日历，左列天气/时间 + 黄历
-        draw_section(ui, s, &cur, PANEL_W, CAL_TOP_LAND - 128.5, || draw_calendar(p, s, ui));
-        draw_section(ui, s, &cur, 0.0, ALMANAC_TOP_LAND - ALMANAC_TOP, || draw_almanac(p, s, ui));
-    } else {
-        draw_calendar(p, s, ui);
-        draw_almanac(p, s, ui);
+    // 设置覆盖层打开时隐藏主界面（对应原型 .st-open）：页面底板只由设置覆盖层绘制一次，
+    // 页面背景透明度调低时直接透出桌面，不会透出后方主界面内容
+    let st_open = ui.settings.is_some();
+    if !st_open {
+        draw_panel_bg(p, s, pw, ph);
+        draw_titlebar(p, s, ui, pw);
+        draw_hero(p, s, ui);
+        if ui.landscape {
+            // 左右布局：右列日历，左列天气/时间 + 黄历
+            draw_section(ui, s, &cur, PANEL_W, CAL_TOP_LAND - 128.5, || draw_calendar(p, s, ui));
+            draw_section(ui, s, &cur, 0.0, ALMANAC_TOP_LAND - ALMANAC_TOP, || draw_almanac(p, s, ui));
+        } else {
+            draw_calendar(p, s, ui);
+            draw_almanac(p, s, ui);
+        }
     }
 
     s.set_transform(&base);
     p.set_alpha(1.0);
 
     // 年月选择器（覆盖在日历上方，z-index 30）
-    if let Some(pk) = &ui.picker {
+    if let Some(pk) = ui.picker.filter(|_| !st_open) {
         let pe = ui.picker_anim.eased(ui.now);
         let h = picker_h(pk.kind);
         let cx = 14.0 + 344.0 / 2.0;
@@ -388,8 +460,10 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
         let (dx, dy) = if ui.landscape { (PANEL_W, CAL_TOP_LAND - 128.5) } else { (0.0, 0.0) };
         s.set_transform(&(m * Matrix3x2::translation(dx, dy) * base));
         ui.hot_off.set((dx, dy));
-        draw_picker(p, s, ui, pk);
+        set_glass_offset(dx, dy);
+        draw_picker(p, s, ui, &pk);
         ui.hot_off.set((0.0, 0.0));
+        set_glass_offset(0.0, 0.0);
         s.set_transform(&base);
         p.set_alpha(1.0);
     }
@@ -500,8 +574,10 @@ pub fn picker_h(kind: PickerKind) -> f32 {
 fn draw_section(ui: &Ui, s: &DrawingSession, base: &Matrix3x2, dx: f32, dy: f32, f: impl FnOnce()) {
     s.set_transform(&(Matrix3x2::translation(dx, dy) * *base));
     ui.hot_off.set((dx, dy));
+    set_glass_offset(dx, dy);
     f();
     ui.hot_off.set((0.0, 0.0));
+    set_glass_offset(0.0, 0.0);
     s.set_transform(base);
 }
 
@@ -547,7 +623,34 @@ pub fn custom_skin_bitmap(s: &DrawingSession) -> Option<windows_canvas::Bitmap> 
 }
 
 thread_local! {
-    static SKIN_LEVEL_CELL: std::cell::Cell<u8> = const { std::cell::Cell::new(2) };
+    /// 自定义图片背景浓度百分比（0..=100，越大图片越清晰、底衬越薄）
+    static SKIN_LEVEL_PCT_CELL: std::cell::Cell<u8> = const { std::cell::Cell::new(50) };
+}
+
+thread_local! {
+    /// 自定义皮肤图片库缩略图缓存：路径 → 已解码位图（未找到 / 解码失败缓存 None）
+    static SKIN_THUMB_CACHE: RefCell<Vec<(std::path::PathBuf, Option<windows_canvas::Bitmap>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// 读取任意自定义皮肤图片用于皮肤页缩略图（带缓存；同一路径解码一次）。
+pub fn skin_image_bitmap(s: &DrawingSession, path: &std::path::Path) -> Option<windows_canvas::Bitmap> {
+    if !path.is_file() {
+        return None;
+    }
+    ensure_thread_com();
+    SKIN_THUMB_CACHE.with(|c| {
+        let mut all = c.borrow_mut();
+        if let Some((_, b)) = all.iter().find(|(p, _)| p == path) {
+            return b.clone();
+        }
+        let b = s.load_bitmap(path).ok();
+        if all.len() >= 12 {
+            all.remove(0);
+        }
+        all.push((path.to_path_buf(), b.clone()));
+        b
+    })
 }
 
 /// 主动释放当前线程缓存的自定义皮肤位图（在渲染目标销毁后、进程/TLS 析构前调用，保证 COM 对象在有效上下文释放）。
@@ -557,22 +660,155 @@ pub fn clear_skin_bitmap_cache() {
         cur.2 = None;
         cur.1 = None;
     });
+    SKIN_THUMB_CACHE.with(|c| c.borrow_mut().clear());
     SKIN_BG_CACHE.with(|c| c.borrow_mut().clear());
+    GLASS_BLUR_CACHE.with(|c| c.borrow_mut().clear());
+    GLASS_SHARP_CACHE.with(|c| c.borrow_mut().clear());
+    GLASS_CARD_CACHE.with(|c| c.borrow_mut().clear());
 }
 
-/// 当前图片浓度档位（由宿主在启动 / 切换 / 重载配置时写入）。
+/// 当前图片浓度百分比（0..=100，由宿主在启动 / 切换 / 滑块拖动 / 重载配置时写入）。
+pub fn set_skin_level_pct(pct: u8) {
+    SKIN_LEVEL_PCT_CELL.with(|c| c.set(pct.min(100)));
+}
+
+pub fn skin_level_pct() -> u8 {
+    SKIN_LEVEL_PCT_CELL.with(|c| c.get())
+}
+
+/// 兼容旧接口：以 0..4 档位设置浓度（0→0%，25→25%……）。
 pub fn set_skin_level(lv: u8) {
-    SKIN_LEVEL_CELL.with(|c| c.set(lv.min(4)));
+    set_skin_level_pct(lv.min(4) * 25);
 }
 
+/// 兼容旧接口：返回 0..4 档位（由百分比四舍五入得到）。
 pub fn skin_level() -> u8 {
-    SKIN_LEVEL_CELL.with(|c| c.get())
+    ((skin_level_pct() as f32 / 25.0).round() as u8).min(4)
+}
+
+// ---------------------------------------------------------------------------
+// 全局液态玻璃开关与当前帧上下文（主面板 / 设置 / 记事窗口 / 提醒弹窗共用）
+// ---------------------------------------------------------------------------
+
+static GLASS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// 宿主在配置变化时同步液态玻璃总开关（影响所有窗口与界面卡片）。
+pub fn set_glass_enabled(v: bool) {
+    GLASS_ENABLED.store(v, Ordering::Relaxed);
+}
+
+pub fn glass_enabled() -> bool {
+    GLASS_ENABLED.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy)]
+struct GlassFrame {
+    pw: f32,
+    ph: f32,
+    px: f32,
+    py: f32,
+}
+
+thread_local! {
+    /// 当前帧面板尺寸与指针位置（用于磨砂底图取样范围与跟随指针的柔光高光）
+    static GLASS_FRAME: RefCell<GlassFrame> = const { RefCell::new(GlassFrame { pw: 0.0, ph: 0.0, px: -9999.0, py: -9999.0 }) };
+    /// 当前绘制局部坐标系相对面板的偏移（设置页分栏 / 横版分区域绘制时由 with_col / draw_section 设置）
+    static GLASS_OFFSET: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) };
+}
+
+/// 每帧绘制开始时由各窗口入口调用：记录面板逻辑尺寸、指针位置并复位局部偏移。
+pub fn begin_glass_frame(pw: f32, ph: f32, pointer: (f32, f32)) {
+    GLASS_FRAME.with(|f| {
+        *f.borrow_mut() = GlassFrame {
+            pw,
+            ph,
+            px: pointer.0,
+            py: pointer.1,
+        };
+    });
+    GLASS_OFFSET.with(|c| c.set((0.0, 0.0)));
+}
+
+/// 与 `Ui::hot_off` 同步的局部坐标偏移（绘制玻璃卡片时换算为面板坐标以正确取样 / 高光定位）。
+pub fn set_glass_offset(dx: f32, dy: f32) {
+    GLASS_OFFSET.with(|c| c.set((dx, dy)));
+}
+
+/// 玻璃填充统一入口：开启液态玻璃时绘制磨砂/半透明玻璃卡片，否则保持原白色卡片底。
+/// 供主界面、设置页、记事窗口、提醒弹窗等所有卡片复用。
+pub fn fill_card(p: &Painter, s: &DrawingSession, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    fill_card_tinted(p, s, x, y, w, h, r, None);
+}
+
+/// 带不透明底衬的玻璃卡片（模态弹窗专用）：在玻璃表面内叠加一层高不透明度面板底色，
+/// 压住后方列表内容避免文字透出，同时保留顶部高光与亮边。
+pub fn fill_card_modal(p: &Painter, s: &DrawingSession, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let bg = pal().surface;
+    let veil = ColorF::new(bg.r, bg.g, bg.b, if is_dark() { 0.88 } else { 0.86 });
+    let tint = move |tx: f32, ty: f32| {
+        if glass_enabled() {
+            p.fill_rrect(s, tx, ty, w, h, r, veil);
+        }
+    };
+    fill_card_tinted(p, s, x, y, w, h, r, Some(&tint));
+}
+
+/// 带色调层的玻璃卡片：`tint(x, y)` 在玻璃底之上、高光与亮边之下绘制（坐标为面板坐标系）。
+/// 用于天气悬停卡 / 天气详情弹窗等自带深色主题底的卡片，保留其色调同时获得玻璃质感。
+pub fn fill_card_tinted(
+    p: &Painter,
+    s: &DrawingSession,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    tint: Option<&dyn Fn(f32, f32)>,
+) {
+    if glass_enabled() {
+        glass_surface_impl(p, s, x, y, w, h, r, tint);
+    } else {
+        let pa = p.alpha();
+        let ca = crate::theme::eff_card_alpha_f();
+        if ca < 0.999 {
+            p.set_alpha(pa * ca);
+        }
+        p.fill_rrect(s, x, y, w, h, r, pal().surface);
+        if let Some(t) = tint {
+            t(x, y);
+        }
+        if ca < 0.999 {
+            p.set_alpha(pa);
+        }
+    }
 }
 
 thread_local! {
     /// 多尺寸缓存：主面板与记事窗口宽高不同，避免两者同屏时互相顶掉缓存反复重绘位图
     static SKIN_BG_CACHE: RefCell<Vec<(u64, std::path::PathBuf, f32, f32, windows_canvas::Bitmap)>> =
         const { RefCell::new(Vec::new()) };
+}
+
+/// 把自定义皮肤图片以 cover 方式铺满 `target_w × target_h` 像素的离屏目标并读回预乘 BGRA 像素。
+fn cover_pixels(p: &Painter, s: &DrawingSession, path: &std::path::Path, target_w: u32, target_h: u32) -> Option<Vec<u8>> {
+    let src = s.load_bitmap(path).ok()?;
+    let (bw, bh) = (src.width(), src.height());
+    if bw <= 0.5 || bh <= 0.5 {
+        return None;
+    }
+    let rt = p.device.create_render_target(target_w, target_h).ok()?;
+    let sc = (target_w as f32 / bw).max(target_h as f32 / bh);
+    let (dw, dh) = (bw * sc, bh * sc);
+    let dest = Rect::from_xywh((target_w as f32 - dw) / 2.0, (target_h as f32 - dh) / 2.0, dw, dh);
+    rt.draw(|rs| {
+        rs.clear(ColorF::new(0.0, 0.0, 0.0, 0.0));
+        rs.draw_bitmap(&src, &dest, 1.0);
+        Ok(())
+    })
+    .ok()?;
+    let px = rt.read_pixels().ok()?;
+    drop(rt);
+    Some(px)
 }
 
 /// 预渲染自定义皮肤 cover 底图到面板尺寸，并在 CPU 侧给四角做抗锯齿圆角 alpha 遮罩（预乘 BGRA），
@@ -595,25 +831,10 @@ fn custom_skin_backdrop_bitmap(p: &Painter, s: &DrawingSession, w: f32, h: f32) 
             return Some(b);
         }
         let bmp = (|| {
-            let src = s.load_bitmap(&path).ok()?;
-            let (bw, bh) = (src.width(), src.height());
-            if bw <= 0.5 || bh <= 0.5 {
-                return None;
-            }
             let pw_px = w.round().max(1.0) as u32;
             let ph_px = h.round().max(1.0) as u32;
-            let rt = p.device.create_render_target(pw_px, ph_px).ok()?;
-            let sc = (w / bw).max(h / bh);
-            let (dw, dh) = (bw * sc, bh * sc);
-            let dest = Rect::from_xywh((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
-            rt.draw(|rs| {
-                rs.clear(ColorF::new(0.0, 0.0, 0.0, 0.0));
-                rs.draw_bitmap(&src, &dest, 1.0);
-                Ok(())
-            })
-            .ok()?;
-            let mut px = rt.read_pixels().ok()?;
-            drop(rt);
+            // 与原图清晰图层共用同一份 cover 像素缓存，避免重复离屏渲染 / 读回
+            let mut px = (*glass_sharp_pixels(p, s, &path, pw_px, ph_px)?).clone();
             // 圆角盒 SDF 遮罩：仅对圆角矩形外的像素（四角扇形区）衰减 alpha
             let (wf, hf, r) = (pw_px as f32, ph_px as f32, PANEL_CORNER_R);
             let (cx, cy, hx, hy) = (wf * 0.5, hf * 0.5, wf * 0.5, hf * 0.5);
@@ -648,18 +869,441 @@ fn custom_skin_backdrop_bitmap(p: &Painter, s: &DrawingSession, w: f32, h: f32) 
     })
 }
 
-/// 主面板 / 设置覆盖层统一的背景绘制：预设皮肤渐变，或自定义图片 cover 铺满 + 半透明可读性底衬。
+// ---------------------------------------------------------------------------
+// 液态玻璃特效（常规设置可独立开关）：磨砂模糊底（预烘缓存）+ 半透明玻璃底 + 镜面高光 + 跟随指针柔光
+// ---------------------------------------------------------------------------
+
+struct GlassBlur {
+    epoch: u64,
+    path: std::path::PathBuf,
+    w: f32,
+    h: f32,
+    dw: u32,
+    dh: u32,
+    /// 预乘 BGRA 低分辨率模糊底图像素
+    px: std::rc::Rc<Vec<u8>>,
+}
+
+struct GlassSharp {
+    epoch: u64,
+    path: std::path::PathBuf,
+    pw: u32,
+    ph: u32,
+    /// 预乘 BGRA 原图（清晰）cover 像素，尺寸与整窗底图渲染像素一致
+    px: std::rc::Rc<Vec<u8>>,
+}
+
+thread_local! {
+    /// 磨砂模糊底缓存（自定义图片皮肤）：整幅面板缩到 1/5 的低分辨率模糊像素，约 40~80 KB
+    static GLASS_BLUR_CACHE: RefCell<Vec<GlassBlur>> = const { RefCell::new(Vec::new()) };
+    /// 原图清晰像素缓存：自定义背景按面板像素尺寸 cover 渲染一次并读回，供高浓度清晰图层与整窗底图共用
+    static GLASS_SHARP_CACHE: RefCell<Vec<GlassSharp>> = const { RefCell::new(Vec::new()) };
+    /// 玻璃卡片底图缓存：(皮肤 epoch, 图片路径, 几何参数键（key[7] 0=磨砂 1=清晰）, 圆角裁剪位图)
+    static GLASS_CARD_CACHE: RefCell<Vec<(u64, std::path::PathBuf, [u32; 8], windows_canvas::Bitmap)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// 读取（或首次渲染并缓存）自定义背景原图在 `pw_px × ph_px` 像素尺寸下的 cover 清晰像素。
+fn glass_sharp_pixels(
+    p: &Painter,
+    s: &DrawingSession,
+    path: &std::path::Path,
+    pw_px: u32,
+    ph_px: u32,
+) -> Option<std::rc::Rc<Vec<u8>>> {
+    let epoch = skin_epoch();
+    ensure_thread_com();
+    GLASS_SHARP_CACHE.with(|c| {
+        let mut all = c.borrow_mut();
+        all.retain(|e| e.epoch == epoch && e.path == path);
+        if let Some(e) = all.iter().find(|e| e.pw == pw_px && e.ph == ph_px) {
+            return Some(e.px.clone());
+        }
+        let px = std::rc::Rc::new(cover_pixels(p, s, path, pw_px, ph_px)?);
+        if all.len() >= 4 {
+            all.remove(0);
+        }
+        all.push(GlassSharp {
+            epoch,
+            path: path.to_path_buf(),
+            pw: pw_px,
+            ph: ph_px,
+            px: px.clone(),
+        });
+        Some(px)
+    })
+}
+
+/// O(n) 盒式模糊（水平 + 垂直两遍，边缘钳制），用于磨砂底图。
+fn box_blur_px(px: &mut [u8], w: u32, h: u32, radius: i32) {
+    let (wi, hi) = (w as i32, h as i32);
+    if wi <= 1 || hi <= 1 || radius <= 0 {
+        return;
+    }
+    let mut tmp = vec![0u8; px.len()];
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut sum = [0i32; 4];
+            for k in -radius..=radius {
+                let xx = (x + k).clamp(0, wi - 1);
+                let i = ((y * wi + xx) * 4) as usize;
+                for c in 0..4 {
+                    sum[c] += px[i + c] as i32;
+                }
+            }
+            let cnt = (radius * 2 + 1).max(1);
+            let o = ((y * wi + x) * 4) as usize;
+            for c in 0..4 {
+                tmp[o + c] = (sum[c] / cnt) as u8;
+            }
+        }
+    }
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut sum = [0i32; 4];
+            for k in -radius..=radius {
+                let yy = (y + k).clamp(0, hi - 1);
+                let i = ((yy * wi + x) * 4) as usize;
+                for c in 0..4 {
+                    sum[c] += tmp[i + c] as i32;
+                }
+            }
+            let cnt = (radius * 2 + 1).max(1);
+            let o = ((y * wi + x) * 4) as usize;
+            for c in 0..4 {
+                px[o + c] = (sum[c] / cnt) as u8;
+            }
+        }
+    }
+}
+
+/// 磨砂模糊底图：把自定义背景图缩到面板 1/5 大小再做两遍盒式模糊（预乘 BGRA），
+/// 只在换图 / 首次开启时算一次并缓存（约 0.1~0.3 ms、64KB 内存）。预设皮肤或无图返回 None。
+fn glass_blur_pixels(p: &Painter, s: &DrawingSession, w: f32, h: f32) -> Option<(std::rc::Rc<Vec<u8>>, u32, u32)> {
+    let epoch = skin_epoch();
+    let path = custom_skin_file()?;
+    if !path.is_file() {
+        return None;
+    }
+    ensure_thread_com();
+    GLASS_BLUR_CACHE.with(|c| {
+        let mut all = c.borrow_mut();
+        all.retain(|e| e.epoch == epoch && e.path == path);
+        if let Some(e) = all.iter().find(|e| (e.w - w).abs() <= 0.01 && (e.h - h).abs() <= 0.01) {
+            return Some((e.px.clone(), e.dw, e.dh));
+        }
+        let dw = ((w / 5.0).ceil() as u32).max(4);
+        let dh = ((h / 5.0).ceil() as u32).max(4);
+        let mut px = cover_pixels(p, s, &path, dw, dh)?;
+        box_blur_px(&mut px, dw, dh, 3);
+        box_blur_px(&mut px, dw, dh, 3);
+        let rc = std::rc::Rc::new(px);
+        if all.len() >= 4 {
+            all.remove(0);
+        }
+        all.push(GlassBlur {
+            epoch,
+            path,
+            w,
+            h,
+            dw,
+            dh,
+            px: rc.clone(),
+        });
+        Some((rc, dw, dh))
+    })
+}
+
+/// 玻璃卡片底图：按卡片在面板中的矩形从磨砂底图（或原图清晰像素）裁剪并双线性放大，
+/// 四角做圆角 SDF alpha 遮罩（预乘 BGRA）。`clear=false` 为磨砂模糊层，`clear=true` 为原图清晰层。
+/// 缓存键含皮肤 epoch / 图片路径 / 面板与卡片几何 / 图层类型，换图或改布局自动失效。
+#[allow(clippy::too_many_arguments)]
+fn glass_card_bitmap(
+    p: &Painter,
+    s: &DrawingSession,
+    panel_w: f32,
+    panel_h: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    clear: bool,
+) -> Option<windows_canvas::Bitmap> {
+    let epoch = skin_epoch();
+    let path = custom_skin_file()?;
+    let key = [
+        panel_w.to_bits(),
+        panel_h.to_bits(),
+        x.to_bits(),
+        y.to_bits(),
+        w.to_bits(),
+        h.to_bits(),
+        r.to_bits(),
+        if clear { 1 } else { 2 },
+    ];
+    let hit = GLASS_CARD_CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|e| e.0 == epoch && e.1 == path && e.2 == key)
+            .map(|e| e.3.clone())
+    });
+    if let Some(b) = hit {
+        return Some(b);
+    }
+    let (src, sw, sh) = if clear {
+        let pw_px = panel_w.round().max(1.0) as u32;
+        let ph_px = panel_h.round().max(1.0) as u32;
+        (glass_sharp_pixels(p, s, &path, pw_px, ph_px)?, pw_px, ph_px)
+    } else {
+        let (blur, dw, dh) = glass_blur_pixels(p, s, panel_w, panel_h)?;
+        (blur, dw, dh)
+    };
+    let cw = w.round().max(1.0) as u32;
+    let ch = h.round().max(1.0) as u32;
+    let (swf, shf) = (sw as f32, sh as f32);
+    let (hx, hy) = (cw as f32 * 0.5, ch as f32 * 0.5);
+    let mut out = vec![0u8; (cw as usize) * (ch as usize) * 4];
+    for py in 0..ch {
+        for px in 0..cw {
+            // 面板 DIP 坐标中心 → 源像素坐标（双线性采样）
+            let fx = x + (px as f32 + 0.5) / cw as f32 * w;
+            let fy = y + (py as f32 + 0.5) / ch as f32 * h;
+            let sx = (fx / panel_w) * swf - 0.5;
+            let sy = (fy / panel_h) * shf - 0.5;
+            let (x0, y0) = (sx.floor(), sy.floor());
+            let (tx, ty) = (sx - x0, sy - y0);
+            let ix0 = (x0 as i32).clamp(0, sw as i32 - 1) as usize;
+            let iy0 = (y0 as i32).clamp(0, sh as i32 - 1) as usize;
+            let ix1 = (ix0 + 1).min(sw as usize - 1);
+            let iy1 = (iy0 + 1).min(sh as usize - 1);
+            // 圆角 SDF 遮罩（像素坐标系）
+            let qx = ((px as f32 + 0.5) - hx).abs() - (hx - r);
+            let qy = ((py as f32 + 0.5) - hy).abs() - (hy - r);
+            let cov = if qx <= 0.0 && qy <= 0.0 {
+                1.0
+            } else {
+                let d = (qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0)).sqrt() + qx.max(qy).min(0.0) - r;
+                (0.5 - d).clamp(0.0, 1.0)
+            };
+            if cov <= 0.0 {
+                continue;
+            }
+            let i = ((py * cw + px) * 4) as usize;
+            for c in 0..4 {
+                let p00 = src[(iy0 * sw as usize + ix0) * 4 + c] as f32;
+                let p10 = src[(iy0 * sw as usize + ix1) * 4 + c] as f32;
+                let p01 = src[(iy1 * sw as usize + ix0) * 4 + c] as f32;
+                let p11 = src[(iy1 * sw as usize + ix1) * 4 + c] as f32;
+                let v = (p00 * (1.0 - tx) + p10 * tx) * (1.0 - ty) + (p01 * (1.0 - tx) + p11 * tx) * ty;
+                out[i + c] = (v * cov + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    let bmp = s
+        .create_bitmap_with_alpha(&out, cw, ch, windows_canvas::AlphaMode::Premultiplied)
+        .ok()?;
+    GLASS_CARD_CACHE.with(|c| {
+        let mut all = c.borrow_mut();
+        all.retain(|e| e.0 == epoch);
+        if all.len() >= 40 {
+            all.remove(0);
+        }
+        all.push((epoch, path, key, bmp.clone()));
+    });
+    Some(bmp)
+}
+
+/// 液态玻璃表面绘制核心：磨砂模糊底（自定义图片时）+ 半透明玻璃底 + 镜面高光 + 水滴反光 +
+/// 跟随指针的柔光高光 + 1px 亮边。
+/// `(x, y)` 为当前绘制变换下的局部坐标（直接用于绘制）；面板坐标 = 局部 + `GLASS_OFFSET`，
+/// 仅用于磨砂底图取样与指针命中（面板尺寸与指针位置取自当前帧上下文 `begin_glass_frame`）。
+fn glass_surface_impl(p: &Painter, s: &DrawingSession, x: f32, y: f32, w: f32, h: f32, r: f32, tint: Option<&dyn Fn(f32, f32)>) {
+    let dark = is_dark();
+    let (pw, ph, px, py) = GLASS_FRAME.with(|f| {
+        let f = f.borrow();
+        (f.pw, f.ph, f.px, f.py)
+    });
+    let (ox, oy) = GLASS_OFFSET.with(|c| c.get());
+    let (gx, gy) = (x + ox, y + oy);
+    let r = r.min(w * 0.5).min(h * 0.5);
+    // 「样式→卡片不透明度」：全局调低卡片底层（磨砂/玻璃底/高光）的 alpha，文字与描边保持不变
+    let card_a = crate::theme::eff_card_alpha_f();
+    let base_alpha = p.alpha();
+    p.set_alpha(base_alpha * card_a);
+    // 自定义图片时的清晰度（0=全磨砂毛玻璃，1=原图清晰玻璃）；预设皮肤无图恒为 0，保持原玻璃观感
+    let clarity = if is_custom_skin() { skin_level_pct() as f32 / 100.0 } else { 0.0 };
+    // 卡片下方柔和投影，增强悬浮感
+    p.fill_rrect(s, x, y + 1.0, w, h, r, pal().shadow(if dark { 0.045 } else { 0.085 }));
+    let mut frosted = false;
+    if is_custom_skin() && pw > 1.0 && ph > 1.0 {
+        // 浓度越高原图越清晰：清晰层常驻底层，磨砂模糊层按 (1 - 浓度) 透明度叠加实现平滑过渡
+        let mut frosted_a = 1.0f32;
+        if clarity > 0.001 {
+            if let Some(cbmp) = glass_card_bitmap(p, s, pw, ph, gx, gy, w, h, r, true) {
+                s.draw_bitmap(&cbmp, &Rect::from_xywh(x, y, w, h), card_a);
+                frosted_a = (1.0 - clarity).clamp(0.0, 1.0);
+            }
+        }
+        if let Some(bmp) = glass_card_bitmap(p, s, pw, ph, gx, gy, w, h, r, false) {
+            if frosted_a > 0.001 {
+                s.draw_bitmap(&bmp, &Rect::from_xywh(x, y, w, h), frosted_a * card_a);
+            }
+            // 玻璃底色与面板底衬同色系，保证文字对比度与整体通透
+            let a = (skin_overlay_alpha_pct(skin_level_pct(), dark) * 0.80).clamp(0.16, 0.82);
+            let veil = if dark { rgba(22, 25, 32, a) } else { rgba(252, 252, 253, a) };
+            p.fill_rrect(s, x, y, w, h, r, veil);
+            frosted = true;
+        }
+    }
+    if !frosted {
+        // 预设皮肤 / 无可模糊背景：半透明玻璃底（上亮下稍暗，透出下方皮肤色）
+        let (top, bot) = if dark {
+            (rgba(46, 53, 66, 0.58), rgba(30, 35, 45, 0.50))
+        } else {
+            (rgba(255, 255, 255, 0.62), rgba(248, 250, 253, 0.44))
+        };
+        p.fill_rrect_linear(s, x, y, w, h, r, 180.0, &[(0.0, top), (1.0, bot)]);
+    }
+    if let Some(t) = tint {
+        t(x, y);
+    }
+    // 顶部镜面高光 + 底部折射亮边（玻璃受光感 / 水滴质感）；高浓度清晰玻璃时削弱高光避免泛白
+    let spec = 1.0 - 0.45 * clarity;
+    let top_a = (if dark { 0.12 } else { 0.38 }) * spec;
+    p.fill_rrect_linear(
+        s,
+        x,
+        y,
+        w,
+        h,
+        r,
+        180.0,
+        &[
+            (0.0, white(top_a)),
+            (0.22, white(top_a * 0.35)),
+            (0.52, white(0.0)),
+            (1.0, white(if dark { 0.05 } else { 0.14 })),
+        ],
+    );
+    // 左上偏中一抹柔和高光（水滴反光）
+    let glint = if dark { 0.10 } else { 0.24 } * (1.0 - 0.5 * clarity);
+    p.fill_rect_radial(
+        s,
+        x,
+        y,
+        w,
+        h,
+        r,
+        Vector2::new(x + w * 0.22, y + h * 0.16),
+        w * 0.55,
+        h * 0.55,
+        &[
+            (0.0, white(glint)),
+            (0.55, white(glint * 0.29)),
+            (1.0, white(0.0)),
+        ],
+    );
+    // 跟随指针的柔光高光：鼠标落在卡片内时，光斑随指针轻移（液态反光感）
+    let (lpx, lpy) = (px - ox, py - oy);
+    if lpx >= x && lpx <= x + w && lpy >= y && lpy <= y + h {
+        let hx = lpx.clamp(x + r, x + w - r);
+        let hy = lpy.clamp(y + r * 0.5, y + h - r * 0.5);
+        let ga = if dark { 0.30 } else { 0.40 };
+        p.fill_rect_radial(
+            s,
+            x,
+            y,
+            w,
+            h,
+            r,
+            Vector2::new(hx, hy),
+            w * 0.42,
+            h * 0.80,
+            &[(0.0, white(ga)), (0.5, white(ga * 0.38)), (1.0, white(0.0))],
+        );
+    }
+    // 还原整体透明度：描边始终保持清晰，不随卡片不透明度衰减
+    p.set_alpha(base_alpha);
+    // 外缘折射暗线 + 1px 高亮边（玻璃厚度） + 内缘轻微暗边
+    let outer = if dark { rgba(0, 0, 0, 0.22) } else { rgba(15, 30, 60, 0.11) };
+    p.inset_border(s, x, y, w, h, r, outer, 1.0);
+    let edge = if dark { rgba(255, 255, 255, 0.20) } else { rgba(255, 255, 255, 0.82) };
+    if r > 1.0 {
+        p.inset_border(s, x + 1.0, y + 1.0, w - 2.0, h - 2.0, (r - 1.0).max(0.0), edge, 1.0);
+    }
+    let inner = if dark { rgba(0, 0, 0, 0.16) } else { rgba(30, 50, 90, 0.05) };
+    if r > 2.0 {
+        p.inset_border(s, x + 2.0, y + 2.0, w - 4.0, h - 4.0, (r - 2.0).max(0.0), inner, 1.0);
+    }
+}
+
+/// 主面板卡片入口（兼容旧调用）：在当前帧上下文下绘制玻璃表面。
+pub fn draw_glass_card(p: &Painter, s: &DrawingSession, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    glass_surface_impl(p, s, x, y, w, h, r, None);
+}
+
+/// 主面板 / 设置覆盖层统一的背景绘制：预设颜色渐变，或自定义背景图 cover 铺满 + 半透明可读性底衬。
 /// 背景与外框统一使用 `PANEL_CORNER_R` 圆角，四角外部保持透明（由 DirectComposition 窗口呈现）。
 pub fn draw_panel_backdrop(p: &Painter, s: &DrawingSession, w: f32, h: f32) {
+    // 「外观→透明度→页面背景透明度」：整个页面底板（主界面与设置页）透出桌面的程度
+    draw_panel_backdrop_with(p, s, w, h, crate::theme::eff_page_alpha_f());
+}
+
+/// 设置覆盖层底图：与主面板同一块页面底板（同样遵循「页面背景透明度」；打开设置时主界面已隐藏）。
+pub fn draw_settings_backdrop(p: &Painter, s: &DrawingSession, w: f32, h: f32) {
+    draw_panel_backdrop_with(p, s, w, h, crate::theme::eff_page_alpha_f());
+}
+
+/// 非玻璃卡片的底色（按「卡片透明度」叠加 alpha）：`a_mul` 为额外乘数（通常传 eff_card_alpha_f）。
+pub fn card_surface(a_mul: f32) -> ColorF {
+    let s = pal().surface;
+    ColorF::new(s.r, s.g, s.b, s.a * a_mul.clamp(0.0, 1.0))
+}
+
+fn draw_panel_backdrop_with(p: &Painter, s: &DrawingSession, w: f32, h: f32, bg_a: f32) {
+    let dark = is_dark();
+    let glass = glass_enabled();
+    let clarity = if is_custom_skin() { skin_level_pct() as f32 / 100.0 } else { 0.0 };
+    let base_alpha = p.alpha();
+    p.set_alpha(base_alpha * bg_a);
     let mut drew_custom = false;
     if is_custom_skin() {
-        if let Some(bmp) = custom_skin_backdrop_bitmap(p, s, w, h) {
-            s.draw_bitmap(&bmp, &Rect::from_xywh(0.0, 0.0, w, h), 1.0);
-            let lv = clamp_skin_level(Some(skin_level()));
-            let a = skin_overlay_alpha(lv, is_dark());
-            let veil = if is_dark() { rgba(22, 25, 32, a) } else { rgba(252, 252, 253, a) };
-            p.fill_rrect(s, 0.0, 0.0, w, h, PANEL_CORNER_R, veil);
-            drew_custom = true;
+        // 液态玻璃开启：整块面板本身就是磨砂玻璃水面（日历、黄历、设置内容都浮在这层水滴玻璃上）
+        if glass && w > 1.0 && h > 1.0 {
+            // 浓度越高原图越清晰：清晰底图常驻底层，磨砂模糊层按 (1 - 浓度) 透明度叠加
+            let mut clear_ok = false;
+            let mut frosted_a = 1.0f32;
+            if clarity > 0.001 {
+                if let Some(sb) = custom_skin_backdrop_bitmap(p, s, w, h) {
+                    s.draw_bitmap(&sb, &Rect::from_xywh(0.0, 0.0, w, h), bg_a);
+                    clear_ok = true;
+                    frosted_a = (1.0 - clarity).clamp(0.0, 1.0);
+                }
+            }
+            if let Some(bmp) = glass_card_bitmap(p, s, w, h, 0.0, 0.0, w, h, PANEL_CORNER_R, false) {
+                if frosted_a > 0.001 {
+                    s.draw_bitmap(&bmp, &Rect::from_xywh(0.0, 0.0, w, h), frosted_a * bg_a);
+                }
+                let a = (skin_overlay_alpha_pct(skin_level_pct(), dark) * 0.78).clamp(0.16, 0.82);
+                let veil = if dark { rgba(22, 25, 32, a) } else { rgba(252, 252, 253, a) };
+                p.fill_rrect(s, 0.0, 0.0, w, h, PANEL_CORNER_R, veil);
+                drew_custom = true;
+            } else if clear_ok {
+                let a = (skin_overlay_alpha_pct(skin_level_pct(), dark) * 0.78).clamp(0.16, 0.82);
+                let veil = if dark { rgba(22, 25, 32, a) } else { rgba(252, 252, 253, a) };
+                p.fill_rrect(s, 0.0, 0.0, w, h, PANEL_CORNER_R, veil);
+                drew_custom = true;
+            }
+        }
+        if !drew_custom {
+            if let Some(bmp) = custom_skin_backdrop_bitmap(p, s, w, h) {
+                s.draw_bitmap(&bmp, &Rect::from_xywh(0.0, 0.0, w, h), bg_a);
+                let a = skin_overlay_alpha_pct(skin_level_pct(), dark);
+                let veil = if dark { rgba(22, 25, 32, a) } else { rgba(252, 252, 253, a) };
+                p.fill_rrect(s, 0.0, 0.0, w, h, PANEL_CORNER_R, veil);
+                drew_custom = true;
+            }
         }
     }
     if !drew_custom {
@@ -674,6 +1318,38 @@ pub fn draw_panel_backdrop(p: &Painter, s: &DrawingSession, w: f32, h: f32) {
             &[(0.0, pal().panel_top), (1.0, pal().panel_bottom)],
         );
     }
+    if glass {
+        // 水面光泽：左上柔光 + 底部微亮，营造「水滴漂浮」的通透感；高浓度清晰玻璃时减弱避免泛白
+        let spec = 1.0 - 0.55 * clarity;
+        let top = (if dark { 0.07 } else { 0.42 }) * spec;
+        p.fill_rect_radial(
+            s,
+            0.0,
+            0.0,
+            w,
+            h,
+            PANEL_CORNER_R,
+            Vector2::new(w * 0.24, h * 0.08),
+            w * 0.95,
+            h * 0.72,
+            &[(0.0, white(top)), (0.45, white(top * 0.35)), (1.0, white(0.0))],
+        );
+        p.fill_rrect_linear(
+            s,
+            0.0,
+            0.0,
+            w,
+            h,
+            PANEL_CORNER_R,
+            180.0,
+            &[
+                (0.0, white(0.0)),
+                (0.76, white(0.0)),
+                (1.0, white((if dark { 0.05 } else { 0.16 }) * spec)),
+            ],
+        );
+    }
+    p.set_alpha(base_alpha);
 }
 
 fn draw_panel_bg(p: &Painter, s: &DrawingSession, w: f32, h: f32) {
@@ -711,7 +1387,7 @@ fn draw_titlebar(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32) {
     let gx = pw - 70.0;
     let cx = pw - 38.0;
     let sx = gx - 34.0; // 快捷皮肤图标：固定在设置齿轮左侧
-    // 空白标题栏可拖动（先登记，按钮后登记以覆盖；右侧为 皮肤 / 记事 / 齿轮 / 关闭）
+    // 空白标题栏可拖动（先登记，按钮后登记以覆盖；右侧为 外观 / 记事 / 齿轮 / 关闭）
     let leftmost_x = if ui.events_on { sx - 34.0 } else { sx };
     let drag_w = (leftmost_x - 14.0).max(20.0);
     ui.add_hot(Hot::Titlebar, 14.0, 12.0, drag_w, 30.0);
@@ -721,7 +1397,7 @@ fn draw_titlebar(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32) {
     let ver = Ts::new(10.5, WEIGHT_NORMAL, 0.0).ls(0.2);
     p.text(s, 18.0 + nw + 6.0, 19.25, concat!("v", env!("CARGO_PKG_VERSION")), &ver, pal().text3);
 
-    // 快捷皮肤入口（调色盘图标：固定显示在设置齿轮左侧，点击直达设置·皮肤页）
+    // 快捷外观入口（调色盘图标：固定显示在设置齿轮左侧，点击直达设置·外观页）
     ui.add_hot(Hot::SkinBtn, sx, 11.0, 32.0, 28.0);
     let skh = ui.ham(Hot::SkinBtn);
     if skh > 0.001 {
@@ -763,12 +1439,16 @@ fn draw_titlebar(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32) {
 }
 
 fn draw_hero(p: &Painter, s: &DrawingSession, ui: &Ui) {
-    // 白色卡片
+    // 顶部卡片（液态玻璃开启时走磨砂玻璃卡片，否则保持原白底）
     let (cx, cy, cw, ch) = (14.0f32, 44.0f32, 344.0f32, 84.5f32);
-    // 0 1px 2px rgba(0,0,0,.03) 外阴影
-    p.fill_rrect(s, cx, cy + 1.0, cw, ch, 11.0, pal().shadow(0.02));
-    p.fill_rrect(s, cx, cy, cw, ch, 11.0, pal().surface);
-    p.inset_border(s, cx, cy, cw, ch, 11.0, pal().line(0.06), 1.0);
+    if ui.glass {
+        draw_glass_card(p, s, cx, cy, cw, ch, 11.0);
+    } else {
+        // 0 1px 2px rgba(0,0,0,.03) 外阴影（卡片底色遵循「卡片透明度」）
+        p.fill_rrect(s, cx, cy + 1.0, cw, ch, 11.0, pal().shadow(0.02));
+        p.fill_rrect(s, cx, cy, cw, ch, 11.0, card_surface(crate::theme::eff_card_alpha_f()));
+        p.inset_border(s, cx, cy, cw, ch, 11.0, pal().line(0.06), 1.0);
+    }
 
     // 左侧天气（仅当天）：hover 背景 + 命中区
     ui.add_hot(Hot::WxTrigger, 26.0, 54.0, 120.0, 64.5);
@@ -1052,7 +1732,7 @@ fn draw_ev_tip(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32) {
     let y = if below + h <= ph - 8.0 { below } else { (cy0 - 5.0 - h).max(8.0) };
 
     p.shadow_rrect(s, x, y, w, h, 12.0, 10.0, 5.0, pal().pop_shadow());
-    p.fill_rrect(s, x, y, w, h, 12.0, pal().surface);
+    fill_card_modal(p, s, x, y, w, h, 12.0);
     p.inset_border(s, x, y, w, h, 12.0, pal().line(0.10), 1.0);
 
     let t_head = Ts::new(12.0, WEIGHT_SEMI, 0.0);
@@ -1270,10 +1950,14 @@ fn draw_almanac_inner(p: &Painter, s: &DrawingSession, ui: &Ui) {
     let t_more = Ts::new(11.5, WEIGHT_NORMAL, 15.525);
     let t_meta = Ts::new(11.0, WEIGHT_NORMAL, 15.95);
 
-    // 卡片背景
-    p.fill_rect(s, cx, top + 1.0, cw, card_h, pal().shadow(0.02));
-    p.fill_rrect(s, cx, top, cw, card_h, 11.0, pal().surface);
-    p.inset_border(s, cx, top, cw, card_h, 11.0, pal().line(0.06), 1.0);
+    // 卡片背景（液态玻璃开启时走磨砂玻璃卡片）
+    if ui.glass {
+        draw_glass_card(p, s, cx, top, cw, card_h, 11.0);
+    } else {
+        p.fill_rect(s, cx, top + 1.0, cw, card_h, pal().shadow(0.02));
+        p.fill_rrect(s, cx, top, cw, card_h, 11.0, card_surface(crate::theme::eff_card_alpha_f()));
+        p.inset_border(s, cx, top, cw, card_h, 11.0, pal().line(0.06), 1.0);
+    }
 
     // 黄历徽标
     let badge_y = head_y + (head_h - badge_h) / 2.0;
@@ -1350,7 +2034,7 @@ fn draw_picker(p: &Painter, s: &DrawingSession, ui: &Ui, pk: &Picker) {
     ui.add_hot(Hot::PickerBg, x0, y0, w, h);
     // 阴影 + 白底 + 1px 描边
     p.shadow_rrect(s, x0, y0, w, h, 12.0, 22.0, 10.0, pal().pop_shadow());
-    p.fill_rrect(s, x0, y0, w, h, 12.0, pal().surface);
+    fill_card_modal(p, s, x0, y0, w, h, 12.0);
     p.inset_border(s, x0, y0, w, h, 12.0, pal().line(0.07), 1.0);
 
     let grid_x = x0 + 10.0;

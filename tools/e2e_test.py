@@ -489,6 +489,56 @@ class CalendarInstance:
             time.sleep(0.035)
             user32.PostMessageW(hwnd, 0x0202, 0, lp)  # WM_LBUTTONUP
 
+    def drag_hot(self, name: str, fx0: float, fx1: float, scope: str = "main") -> None:
+        """真实鼠标拖拽热区（用于浓度滑块）：从热区宽度比例 fx0 按下，分步移动到 fx1 后松开。"""
+        s = self.snapshot()
+        hwnd = int(s["hwnd"]) if scope == "main" else int(s["ev_hwnd"])
+        h = self.find_hot(name, s)
+        assert h is not None, f"热区不存在: {name}"
+        assert hwnd and user32.IsWindow(hwnd), f"窗口句柄无效: {hwnd}"
+        rc = wintypes.RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rc))
+        cw = max(1, rc.right - rc.left)
+        panel_w = s.get("panel_w") or 372.0
+        scale = (cw / panel_w) if scope == "main" else float(s.get("ev_scale") or 1.0)
+        x0 = int((h["x"] + h["w"] * fx0) * scale)
+        x1 = int((h["x"] + h["w"] * fx1) * scale)
+        y0 = int((h["y"] + h["h"] * 0.5) * scale)
+        steps = 8
+        if NATIVE_INPUT:
+            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+            user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002)
+            user32.SetForegroundWindow(hwnd)
+            user32.BringWindowToTop(hwnd)
+            time.sleep(0.06)
+            p0 = wintypes.POINT(x0, y0)
+            p1 = wintypes.POINT(x1, y0)
+            user32.ClientToScreen(hwnd, ctypes.byref(p0))
+            user32.ClientToScreen(hwnd, ctypes.byref(p1))
+            user32.SetCursorPos(p0.x, p0.y)
+            time.sleep(0.05)
+            user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, None)
+            time.sleep(0.05)
+            for i in range(1, steps + 1):
+                user32.SetCursorPos(p0.x + (p1.x - p0.x) * i // steps, p0.y)
+                time.sleep(0.03)
+            time.sleep(0.05)
+            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, None)
+        else:
+            lp0 = (x0 & 0xFFFF) | ((y0 & 0xFFFF) << 16)
+            user32.PostMessageW(hwnd, 0x0200, 0, lp0)
+            time.sleep(0.02)
+            user32.PostMessageW(hwnd, 0x0201, 1, lp0)
+            time.sleep(0.03)
+            for i in range(1, steps + 1):
+                cx = x0 + (x1 - x0) * i // steps
+                lp = (cx & 0xFFFF) | ((y0 & 0xFFFF) << 16)
+                user32.PostMessageW(hwnd, 0x0200, 1, lp)
+                time.sleep(0.02)
+            lp1 = (x1 & 0xFFFF) | ((y0 & 0xFFFF) << 16)
+            user32.PostMessageW(hwnd, 0x0202, 0, lp1)
+        time.sleep(0.08)
+
     def wheel_to_hot(self, name: str, scope: str = "main") -> None:
         if scope != "main":
             return
@@ -506,8 +556,10 @@ class CalendarInstance:
                     except AssertionError:
                         pass
                     time.sleep(0.2)
-                if want_tab and want_tab in ("general", "features", "skin", "about") and self.snapshot().get("settings_open"):
-                    tab_label = {"general": "General", "features": "Features", "skin": "Skin", "about": "About"}[want_tab]
+                if want_tab == "skin":
+                    want_tab = "appearance"
+                if want_tab and want_tab in ("general", "appearance", "features", "about") and self.snapshot().get("settings_open"):
+                    tab_label = {"general": "General", "appearance": "Appearance", "features": "Features", "about": "About"}[want_tab]
                     if self.snapshot().get("settings_tab") != want_tab:
                         try:
                             self.click_hot(f"StTab({tab_label})")
@@ -570,6 +622,16 @@ def build_binaries_if_needed() -> tuple[Path, Path, Path]:
             subprocess.run(["cargo", "build", "--release", "--locked", "--manifest-path", str(ROOT / crate / "Cargo.toml")], check=True)
     assert exe.exists() and clock.exists() and plug.exists(), "release 二进制缺失，构建失败"
     return exe, clock, plug
+
+
+def _hex_alpha(hex8: str):
+    """#RRGGBBAA → 透明度百分比（0..100）；格式非法返回 None。"""
+    if not isinstance(hex8, str) or len(hex8) != 9 or not hex8.startswith("#"):
+        return None
+    try:
+        return round(int(hex8[7:9], 16) / 255 * 100)
+    except ValueError:
+        return None
 
 
 def run_suite(report_path: Path, keep: bool = False) -> dict:
@@ -902,6 +964,36 @@ def run_suite(report_path: Path, keep: bool = False) -> dict:
         inst.click_hot("StReloadNotes")
         inst.wait_until(lambda st: st.get("today_badge") == badge_before + 1, desc="横版右列重载待办按钮点击生效")
         save_window_bmp(hwnd, artifacts / "06_landscape_features.bmp")
+        # 横版下外观页同样分两列可用：外观模式跨两列，文字在左 / 背景图在右、材质在左 / 透明度在右
+        inst.click_hot("StTab(Appearance)")
+        inst.wait_until(lambda st: st.get("settings_tab") == "appearance" and st.get("landscape") is True, desc="横版下打开外观页")
+        time.sleep(0.25)
+        s_la = inst.snapshot()
+        for need in (
+            [f"Theme({i})" for i in range(4)]
+            + [f"StAccent({i})" for i in range(9)]
+            + [f"StColorChip({i})" for i in range(6)]
+            + [f"StStyleSlider({k})" for k in range(4)]
+            + ["Glass", "StSkinUpload"]
+        ):
+            assert inst.find_hot(need, s_la) is not None, f"横版外观页缺少热区 {need}"
+        h_chip = inst.find_hot("StColorChip(0)", s_la)
+        h_up = inst.find_hot("StSkinUpload", s_la)
+        h_glass = inst.find_hot("Glass", s_la)
+        h_bga = inst.find_hot("StStyleSlider(1)", s_la)
+        assert h_chip["x"] + h_chip["w"] < h_up["x"], f"横版外观页文字/背景图未左右分栏：chip={h_chip} upload={h_up}"
+        assert h_glass["x"] + h_glass["w"] < h_bga["x"], f"横版外观页材质/透明度未左右分栏：glass={h_glass} bgAlpha={h_bga}"
+        assert h_bga["y"] > h_up["y"], "横版外观页第二行应位于自定义背景图下方"
+        # 横版下真实点击预设色点与外观模式
+        inst.click_hot("StAccent(1)")
+        inst.wait_until(lambda st: st.get("accent_preset") == "vermilion", desc="横版点击预设颜色生效")
+        inst.click_hot("StAccent(0)")
+        inst.wait_until(lambda st: st.get("accent_preset") == "default", desc="横版恢复经典预设")
+        inst.click_hot("Theme(2)")
+        inst.wait_until(lambda st: st.get("app_mode") == "dark", desc="横版点击深色模式生效")
+        inst.click_hot("Theme(1)")
+        inst.wait_until(lambda st: st.get("app_mode") == "light", desc="横版恢复浅色模式")
+        save_window_bmp(hwnd, artifacts / "06b_landscape_appearance.bmp")
         # 切回竖版与浅色
         inst.click_hot("StTab(General)")
         inst.wait_until(lambda st: st.get("settings_tab") == "general", desc="横版切回常规")
@@ -963,17 +1055,17 @@ def run_suite(report_path: Path, keep: bool = False) -> dict:
             assert list_other_calendar_pids({first_pid}) == [], "不应残留第二个日历进程"
             ok(f"第二个进程 rc=0 自行退出，原实例 PID={first_pid} 弹出主面板")
 
-        # 17. 皮肤系统：设置→皮肤 Tab、预设色卡持久化、图片浓度档位、自定义图片广播与手动重载、恢复默认
-        begin("skin_switch_custom", "皮肤 Tab：预设色卡点击持久化、浓度调节、自定义图片广播重载与恢复默认")
+        # 17. 外观 · 预设颜色与自定义背景图：9 色点、浓度拖拽滑块、图库（最多 6 张可切换/删除）、旧皮肤字段迁移与恢复默认
+        begin("appearance_presets", "外观 Tab：9 个预设颜色色点、背景浓度滑块、自定义图库（最多 6 张切换/删除）与持久化")
         st0 = inst.snapshot()
         if not st0.get("visible"):
             broadcast_named_msg("ZhishiCalendarShow")
             inst.wait_until(lambda s: s.get("visible"), timeout=6, desc="唤醒主面板")
-        # 标题栏快捷皮肤图标：固定在设置齿轮左侧，点击直接进入设置·皮肤页
+        # 标题栏快捷外观图标：固定在设置齿轮左侧，点击直接进入设置·外观页
         if not st0.get("settings_open"):
             s_title = inst.wait_until(
                 lambda s: inst.find_hot("SkinBtn", s) is not None and inst.find_hot("SettingsBtn", s) is not None,
-                timeout=5, desc="标题栏显示快捷皮肤图标热区",
+                timeout=5, desc="标题栏显示快捷外观图标热区",
             )
             s_title = s_title if isinstance(s_title, dict) and s_title else inst.snapshot()
             sk_h = inst.find_hot("SkinBtn", s_title)
@@ -981,25 +1073,49 @@ def run_suite(report_path: Path, keep: bool = False) -> dict:
             assert sk_h is not None and gear_h is not None, "缺少 SkinBtn 或 SettingsBtn 热区"
             assert abs((sk_h["x"] + sk_h["w"]) - gear_h["x"]) <= 4.0, f"SkinBtn 未紧邻设置齿轮左侧：{sk_h} vs {gear_h}"
             inst.click_hot("SkinBtn")
-            inst.wait_until(lambda s: s.get("settings_open") and s.get("settings_tab") == "skin", timeout=5, desc="SkinBtn 点击直达皮肤页")
-        inst.click_hot("StTab(Skin)")
-        inst.wait_until(lambda s: s.get("settings_tab") == "skin", desc="切到皮肤页")
-        s_sk = inst.snapshot()
-        for need in [f"StSkin({i})" for i in range(6)] + ["StSkinUpload"] + [f"StSkinLevel({i})" for i in range(5)]:
-            assert inst.find_hot(need, s_sk) is not None, f"皮肤页缺少热区 {need}"
+            inst.wait_until(lambda s: s.get("settings_open") and s.get("settings_tab") == "appearance", timeout=5, desc="SkinBtn 点击直达外观页")
+        else:
+            inst.click_hot("StTab(Appearance)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "appearance", desc="切到外观页")
+        s_ap = inst.snapshot()
+        for need in (
+            [f"StAccent({i})" for i in range(9)]
+            + [f"StColorChip({i})" for i in range(6)]
+            + [f"StStyleSlider({k})" for k in range(4)]
+            + ["StSkinUpload"]
+        ):
+            assert inst.find_hot(need, s_ap) is not None, f"外观页缺少热区 {need}"
 
-        # 预设皮肤：点击朱砂红立即生效并写入 config.json
-        inst.click_hot("StSkin(1)")
-        inst.wait_until(lambda s: s.get("skin") == "vermilion", desc="切换到朱砂红皮肤")
+        # 预设颜色：朱砂红 / 琥珀点击立即生效并写入 accent_preset（不启用背景图、不切换外观模式）
+        inst.wheel_to_hot("StAccent(1)")
+        inst.click_hot("StAccent(1)")
+        st_pre = inst.wait_until(lambda s: s.get("accent_preset") == "vermilion", desc="切换预设颜色·朱砂红")
+        assert st_pre.get("skin") == "default", f"点预设颜色不应启用背景图：{st_pre.get('skin')}"
+        assert st_pre.get("app_mode") == "light", f"点预设颜色不应切换外观模式：{st_pre.get('app_mode')}"
         disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        assert disk_cfg.get("skin") == "vermilion", f"config.json 未持久化皮肤：{disk_cfg.get('skin')}"
+        assert disk_cfg.get("accent_preset") == "vermilion", f"config.json 未持久化 accent_preset：{disk_cfg.get('accent_preset')}"
+        inst.click_hot("StAccent(5)")
+        inst.wait_until(lambda s: s.get("accent_preset") == "amber", desc="切换预设颜色·琥珀")
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("accent_preset") == "amber", "config.json 未持久化琥珀预设"
 
-        # 图片浓度档位
-        inst.click_hot("StSkinLevel(4)")
-        inst.wait_until(lambda s: s.get("skin_level") == 4, desc="图片浓度切到 4")
-        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("skin_level") == 4
+        # 背景图浓度滑块：98% → 约 25%，松手写 config.json；点轨道中点回到 50%
+        inst.wheel_to_hot("StStyleSlider(3)")
+        inst.drag_hot("StStyleSlider(3)", 0.98, 0.25)
+        inst.wait_until(
+            lambda s: isinstance(s.get("skin_level_pct"), int) and 20 <= s.get("skin_level_pct") <= 30,
+            desc="拖拽滑块改变背景图浓度",
+        )
+        pct_after = inst.snapshot().get("skin_level_pct")
+        disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert disk_cfg.get("skin_level_pct") == pct_after, (
+            f"config.json 未持久化 skin_level_pct：{disk_cfg.get('skin_level_pct')} vs {pct_after}"
+        )
+        assert disk_cfg.get("skin_level") == round(pct_after / 25), f"skin_level 未随百分比同步：{disk_cfg.get('skin_level')}"
+        inst.drag_hot("StStyleSlider(3)", 0.5, 0.5)
+        inst.wait_until(lambda s: s.get("skin_level_pct") == 50, desc="点击轨道中点恢复 50% 浓度")
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("skin_level_pct") == 50, "config.json 未保存 50% 浓度"
 
-        # 自定义图片：写入真实 BMP 到 skins/ 并手改 config.json → 广播信号重载立即生效（无后台轮询也可显式触发）
+        # 自定义背景图：写入真实 BMP 到 skins/ 并手改 config.json → 广播信号重载立即生效（无后台轮询也可显式触发）
         skins_dir = inst.data_dir / "skins"
         skins_dir.mkdir(parents=True, exist_ok=True)
         sample_bmp = skins_dir / "e2e_custom_skin.bmp"
@@ -1013,38 +1129,477 @@ def run_suite(report_path: Path, keep: bool = False) -> dict:
             row += b"\x00" * (row_bytes - len(row))
             rows += row
         hdr_sz = 54
-        sample_bmp.write_bytes(
+        bmp_bytes = (
             struct.pack("<2sIHHI", b"BM", hdr_sz + len(rows), 0, 0, hdr_sz)
             + struct.pack("<IiiHHIIiiII", 40, bw, bh, 1, 24, 0, len(rows), 2835, 2835, 0, 0)
             + bytes(rows)
         )
+        sample_bmp.write_bytes(bmp_bytes)
         raw_cfg_s = json.loads(cfg_path.read_text(encoding="utf-8"))
         raw_cfg_s["skin"] = "custom"
         raw_cfg_s["skin_file"] = str(sample_bmp)
+        raw_cfg_s["skin_images"] = [str(sample_bmp)]
         raw_cfg_s["skin_level"] = 3
+        raw_cfg_s.pop("skin_level_pct", None)
         cfg_path.write_text(json.dumps(raw_cfg_s, ensure_ascii=False), encoding="utf-8")
         subprocess.run([str(p_port / "zhishi-calendar.exe"), "--reload"], cwd=str(p_port), check=True, timeout=10)
-        inst.wait_until(lambda s: s.get("skin") == "custom", desc="信号重载后启用自定义图片皮肤")
-        assert inst.snapshot().get("skin_level") == 3
+        inst.wait_until(lambda s: s.get("skin") == "custom", desc="信号重载后启用自定义背景图")
+        st_s = inst.wait_until(lambda s: s.get("skin_level_pct") == 75, desc="旧浓度档位 3 自动折算为 75%")
+        assert st_s.get("skin_level") == 3, f"旧 skin_level 折算异常：{st_s.get('skin_level')}"
 
-        # 外部再改成青瓷皮肤（不发信号），用界面「重载配置」按钮加载 → 预设皮肤重载也正常
+        # 外围图库：当前图片在图库第 1 格；删除当前图 → 回退纯色底并清理磁盘副本
+        inst.click_hot("StTab(Features)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "features", desc="切到功能页")
+        inst.click_hot("StTab(Appearance)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "appearance", desc="切回外观页查看图库")
+        inst.wheel_to_hot("StSkinPick(0)")
+        s_gal = inst.wait_until(lambda s: inst.find_hot("StSkinDelete(0)", s) is not None, desc="图库出现删除按钮")
+        assert inst.find_hot("StSkinPick(0)", s_gal) is not None, "图库缺少缩略图热区 StSkinPick(0)"
+        assert inst.find_hot("StSkinUpload", s_gal) is not None, "图库未满 6 张时应显示「添加图片」格"
+        inst.click_hot("StSkinDelete(0)")
+        inst.wait_until(
+            lambda s: s.get("skin") == "default" and (s.get("skin_images") or []) == [],
+            desc="删除当前自定义图片后回退纯色底",
+        )
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("skin_images") == [], "config.json 未移除已删除图片"
+        time.sleep(0.3)
+        assert not sample_bmp.exists(), "删除图库图片应清理磁盘副本"
+
+        # 6 张图库上限：预置 6 张图片 → 显示 6 格且不再显示「添加图片」格，点第 6 格切换背景
+        multi = []
+        for i in range(6):
+            mp = skins_dir / f"e2e_gallery_{i}.bmp"
+            mp.write_bytes(bmp_bytes)
+            multi.append(mp)
+        raw_cfg_s = json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw_cfg_s["skin"] = "custom"
+        raw_cfg_s["skin_file"] = str(multi[0])
+        raw_cfg_s["skin_images"] = [str(p) for p in multi]
+        raw_cfg_s["skin_level_pct"] = 40
+        cfg_path.write_text(json.dumps(raw_cfg_s, ensure_ascii=False), encoding="utf-8")
+        subprocess.run([str(p_port / "zhishi-calendar.exe"), "--reload"], cwd=str(p_port), check=True, timeout=10)
+        s_full = inst.wait_until(
+            lambda s: s.get("skin") == "custom" and len(s.get("skin_images") or []) == 6,
+            desc="重载 6 张自定义图库",
+        )
+        assert s_full.get("skin_level_pct") == 40, f"skin_level_pct 未重载：{s_full.get('skin_level_pct')}"
+        inst.click_hot("StTab(Features)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "features", desc="切到功能页")
+        inst.click_hot("StTab(Appearance)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "appearance", desc="切到外观页查看满图库")
+        s_full2 = inst.wait_until(
+            lambda s: all(inst.find_hot(f"StSkinPick({i})", s) is not None for i in range(6)),
+            desc="图库显示 6 张缩略图",
+        )
+        assert inst.find_hot("StSkinUpload", s_full2) is None, "图库满 6 张时不应再显示「添加图片」格"
+        inst.wheel_to_hot("StSkinPick(5)")
+        inst.click_hot("StSkinPick(5)")
+        inst.wait_until(lambda s: s.get("skin_file") == str(multi[5]), desc="点击第 6 张图库图片切换自定义背景")
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("skin_file") == str(multi[5]), "config.json 未记录切换后的图库图片"
+        # 删除第 2 张（非当前）：其余保留、当前不变、磁盘副本被清理
+        inst.click_hot("StSkinDelete(1)")
+        inst.wait_until(lambda s: len(s.get("skin_images") or []) == 5, desc="删除非当前图库图片")
+        assert inst.snapshot().get("skin_file") == str(multi[5]), "删除非当前图片不应改变当前背景"
+        time.sleep(0.3)
+        assert not multi[1].exists(), "删除图库图片应清理磁盘副本"
+
+        # 旧版字段迁移：外部把 skin 改成旧预设名 celadon 且 accent_preset 为空（旧配置形态）→ 重载后迁到 accent_preset 且 skin 归一 default
+        raw_cfg_s = json.loads(cfg_path.read_text(encoding="utf-8"))
         raw_cfg_s["skin"] = "celadon"
+        raw_cfg_s["accent_preset"] = None
         cfg_path.write_text(json.dumps(raw_cfg_s, ensure_ascii=False), encoding="utf-8")
         time.sleep(0.2)
         inst.click_hot("StTab(Features)")
         inst.wait_until(lambda s: s.get("settings_tab") == "features", desc="切到功能页找重载配置按钮")
         inst.wheel_to_hot("StReloadCfg")
         inst.click_hot("StReloadCfg")
-        inst.wait_until(lambda s: s.get("skin") == "celadon", desc="手动重载配置切换到青瓷皮肤")
+        inst.wait_until(
+            lambda s: s.get("accent_preset") == "celadon" and s.get("skin") == "default",
+            desc="旧皮肤预设名重载后迁移为预设颜色",
+        )
+        # 已显式设置新预设时，残留的旧 skin 预设名不得覆盖它
+        raw_cfg_s = json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw_cfg_s["skin"] = "vermilion"
+        raw_cfg_s["accent_preset"] = "ink"
+        cfg_path.write_text(json.dumps(raw_cfg_s, ensure_ascii=False), encoding="utf-8")
+        time.sleep(0.2)
+        inst.wheel_to_hot("StReloadCfg")
+        inst.click_hot("StReloadCfg")
+        inst.wait_until(
+            lambda s: s.get("accent_preset") == "ink" and s.get("skin") == "default",
+            desc="新 accent_preset 不被旧 skin 预设名覆盖",
+        )
 
-        # 恢复默认经典皮肤与默认浓度档位，不污染后续状态
-        inst.click_hot("StTab(Skin)")
-        inst.wait_until(lambda s: s.get("settings_tab") == "skin", desc="回到皮肤页")
-        inst.click_hot("StSkin(0)")
-        inst.wait_until(lambda s: s.get("skin") == "default", desc="恢复经典皮肤")
-        inst.click_hot("StSkinLevel(2)")
-        inst.wait_until(lambda s: s.get("skin_level") == 2, desc="恢复默认浓度档位")
-        ok("皮肤色卡、浓度档位、自定义图片信号重载与配置重载、持久化全部验证通过")
+        # 恢复默认：经典预设颜色、清空图库、浓度 50%，不污染后续状态
+        raw_cfg_s = json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw_cfg_s.update(
+            {
+                "skin": "default",
+                "skin_file": None,
+                "skin_images": [],
+                "skin_level_pct": 50,
+                "skin_level": 2,
+                "accent_preset": "default",
+            }
+        )
+        cfg_path.write_text(json.dumps(raw_cfg_s, ensure_ascii=False), encoding="utf-8")
+        subprocess.run([str(p_port / "zhishi-calendar.exe"), "--reload"], cwd=str(p_port), check=True, timeout=10)
+        inst.wait_until(
+            lambda s: s.get("skin") == "default"
+            and s.get("accent_preset") == "default"
+            and s.get("skin_level_pct") == 50
+            and (s.get("skin_images") or []) == [],
+            desc="恢复默认预设颜色与 50% 默认浓度",
+        )
+        for mp in multi:
+            try:
+                mp.unlink()
+            except OSError:
+                pass
+        ok("9 个预设色点、背景浓度滑块拖拽、图库 6 张上限/切换/删除/回退、旧字段迁移、信号与手动重载、持久化全部通过")
+
+        # 18. 液态玻璃特效开关（外观→材质）：真实点击开→关，持久化配置并即时改变卡片绘制
+        begin("glass_toggle", "外观「材质·液态玻璃」开关：真实点击开→关，config.json 持久化且画面即时变化")
+        inst.click_hot("StTab(Appearance)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "appearance", desc="切到外观页")
+        inst.wheel_to_hot("Glass")
+        s_gl0 = inst.snapshot()
+        gl_h = inst.find_hot("Glass", s_gl0)
+        assert gl_h is not None, "外观页·材质缺少液态玻璃开关热区 Glass"
+        assert s_gl0.get("glass") is False, "初始状态液态玻璃应为关闭"
+        # 关闭态设置页截图基线（开启后设置页卡片也应变为玻璃表面）
+        time.sleep(0.25)
+        set_off_bmp = artifacts / "18_glass_settings_off.bmp"
+        save_window_bmp(int(inst.snapshot().get("hwnd") or 0), set_off_bmp)
+        assert set_off_bmp.is_file(), "未能抓取液态玻璃关闭态的设置页画面"
+        # 先关闭设置页截一张卡片基线图（玻璃关），再打开开启后截图比对（画面应真实变化）
+        inst.click_hot("StClose")
+        inst.wait_until(lambda s: not s.get("settings_open"), desc="关闭设置页")
+        time.sleep(0.3)
+        hwnd_gl = int(inst.snapshot().get("hwnd") or 0)
+        assert hwnd_gl and user32.IsWindowVisible(hwnd_gl), "关闭设置页后主面板窗口不可见"
+        base_bmp = artifacts / "18_glass_off.bmp"
+        save_window_bmp(hwnd_gl, base_bmp)
+        assert base_bmp.is_file(), "未能抓取液态玻璃关闭态的主面板画面"
+        inst.click_hot("SettingsBtn")
+        inst.wait_until(lambda s: s.get("settings_open") and s.get("settings_tab") == "general", desc="重新打开常规设置")
+        inst.click_hot("StTab(Appearance)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "appearance", desc="切回外观页")
+        inst.wheel_to_hot("Glass")
+        inst.click_hot("Glass")
+        inst.wait_until(lambda s: s.get("glass") is True, desc="玻璃开关开启")
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("glass") is True, "config.json 未持久化 glass=true"
+        time.sleep(0.3)
+        set_on_bmp = artifacts / "18_glass_settings_on.bmp"
+        save_window_bmp(int(inst.snapshot().get("hwnd") or 0), set_on_bmp)
+        assert set_on_bmp.is_file(), "未能抓取液态玻璃开启态的设置页画面"
+        assert set_off_bmp.read_bytes() != set_on_bmp.read_bytes(), "开启液态玻璃后设置页卡片绘制没有变化"
+        inst.click_hot("StClose")
+        inst.wait_until(lambda s: not s.get("settings_open"), desc="关闭设置页查看玻璃效果")
+        time.sleep(0.4)
+        on_bmp = artifacts / "18_glass_on.bmp"
+        save_window_bmp(int(inst.snapshot().get("hwnd") or 0), on_bmp)
+        assert on_bmp.is_file(), "未能抓取液态玻璃开启态的主面板画面"
+        assert base_bmp.read_bytes() != on_bmp.read_bytes(), "开启液态玻璃后主面板画面没有变化"
+        # 再次关闭并验证持久化
+        inst.click_hot("SettingsBtn")
+        inst.wait_until(lambda s: s.get("settings_open") and s.get("settings_tab") == "general", desc="再次打开设置")
+        inst.click_hot("StTab(Appearance)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "appearance", desc="切到外观页")
+        inst.wheel_to_hot("Glass")
+        inst.click_hot("Glass")
+        inst.wait_until(lambda s: s.get("glass") is False, desc="玻璃开关关闭")
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("glass") is False, "config.json 未持久化 glass=false"
+        ok("玻璃开关双向切换、config.json 持久化、开/关画面真实变化全部通过")
+
+        # 19. 外观自定义：外观模式四态、颜色选择器（拖拽 / HEX / 透明度 / 跟随主题 / 完成）、字号与透明度滑块
+        begin("appearance_customize", "外观模式四态、文字色卡颜色选择器（拖拽 / HEX / 透明度 / 跟随主题 / 完成）、字号与透明度滑块并持久化")
+        inst.click_hot("StTab(Appearance)")
+        inst.wait_until(lambda s: s.get("settings_tab") == "appearance", desc="切到外观页")
+        s_st = inst.snapshot()
+        for r in range(6):
+            assert inst.find_hot(f"StColorChip({r})", s_st) is not None, f"文字区缺少角色色块 StColorChip({r})"
+        for k in range(4):
+            assert inst.find_hot(f"StStyleSlider({k})", s_st) is not None, f"外观页缺少滑块 StStyleSlider({k})"
+        for m in range(4):
+            assert inst.find_hot(f"Theme({m})", s_st) is not None, f"外观模式缺少分段按钮 Theme({m})"
+
+        # 外观模式四态：深色 → 自动（跟随系统）→ 浅色 → 自定义（沿用切换前的浅色基准）
+        inst.click_hot("Theme(2)")
+        inst.wait_until(lambda s: s.get("app_mode") == "dark" and s.get("dark") is True, desc="切到深色标准样式")
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("theme") == "dark", "config.json 未持久化 theme=dark"
+        inst.click_hot("Theme(0)")
+        inst.wait_until(lambda s: s.get("app_mode") == "auto", desc="切到自动（跟随系统）")
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("theme") == "system", "config.json 未持久化 theme=system"
+        inst.click_hot("Theme(1)")
+        inst.wait_until(lambda s: s.get("app_mode") == "light" and s.get("dark") is False, desc="切到浅色标准样式")
+        inst.click_hot("Theme(3)")
+        st_cm = inst.wait_until(lambda s: s.get("app_mode") == "custom", desc="切到自定义样式")
+        assert st_cm.get("custom_base") == "light", f"进入自定义应沿用切换前的浅色基准：{st_cm.get('custom_base')}"
+        disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert disk.get("theme") == "custom" and disk.get("custom_base") == "light", (
+            f"自定义模式未持久化：theme={disk.get('theme')} custom_base={disk.get('custom_base')}"
+        )
+
+        # 颜色选择器：点击「强调文字」色块打开浮层，控件热区齐全
+        inst.wheel_to_hot("StColorChip(3)")
+        inst.click_hot("StColorChip(3)")
+        s_cp = inst.wait_until(lambda s: s.get("cp_open") is True and s.get("cp_role") == "accent", desc="打开强调文字颜色选择器")
+        for need in ["CpPanel", "CpSv", "CpHue", "CpAlpha", "CpHex", "CpAlphaInput", "CpReset", "CpDone"]:
+            assert inst.find_hot(need, s_cp) is not None, f"颜色选择器缺少控件热区 {need}"
+        # 拖拽色相-明度方块 / 色相条 / 透明度条 → 实时写入 style_colors.accent 并持久化
+        inst.drag_hot("CpSv", 0.15, 0.85)
+        inst.wait_until(lambda s: "accent" in (s.get("style_colors") or {}), desc="拖拽色相-明度方块写入强调文字色")
+        inst.drag_hot("CpHue", 0.05, 0.75)
+        time.sleep(0.15)
+        col_h = (inst.snapshot().get("style_colors") or {}).get("accent", "")
+        assert isinstance(col_h, str) and len(col_h) == 9 and col_h.startswith("#"), f"强调文字颜色格式异常：{col_h}"
+        inst.drag_hot("CpAlpha", 0.95, 0.5)
+        st_a = inst.wait_until(
+            lambda s: (_hex_alpha((s.get("style_colors") or {}).get("accent", "")) or 0) in range(40, 61),
+            desc="拖拽透明度条写入半透明强调色",
+        )
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("style_colors", {}).get("accent") == st_a.get("style_colors", {}).get("accent"), "config.json 未持久化 accent 自定义色"
+
+        # HEX 输入框：清空后输入 3366ff 回车 → 应用（失焦）
+        inst.click_hot("CpHex")
+        st_f = inst.wait_until(lambda s: s.get("cp_focus") == 1, desc="聚焦 HEX 输入框")
+        hwnd_cp = int(st_f["hwnd"])
+        for _ in range(9):
+            user32.PostMessageW(hwnd_cp, 0x0100, 0x08, 1)
+            time.sleep(0.012)
+        for ch in "3366ff":
+            user32.PostMessageW(hwnd_cp, WM_CHAR, ord(ch), 1)
+            time.sleep(0.018)
+        user32.PostMessageW(hwnd_cp, 0x0100, 0x0D, 1)
+        st_hx = inst.wait_until(
+            lambda s: ((s.get("style_colors") or {}).get("accent", "")).upper().startswith("#3366FF"),
+            desc="HEX 输入框回车应用强调色",
+        )
+        assert st_hx.get("cp_focus") == 0, f"HEX 回车后应失焦：{st_hx.get('cp_focus')}"
+
+        # 「跟随主题」：清除强调文字覆盖并关闭选择器
+        inst.click_hot("CpReset")
+        st_rs = inst.wait_until(lambda s: s.get("cp_open") is False, desc="点击「跟随主题」清除覆盖并关闭选择器")
+        assert "accent" not in (st_rs.get("style_colors") or {}), f"跟随主题后应清除 accent 覆盖：{st_rs.get('style_colors')}"
+        assert "accent" not in (json.loads(cfg_path.read_text(encoding="utf-8")).get("style_colors") or {}), "config.json 未移除 accent 自定义色"
+
+        # 再打开「二级标题」色块 → 透明度数值输入 40% → 点「完成」关闭
+        inst.wheel_to_hot("StColorChip(1)")
+        inst.click_hot("StColorChip(1)")
+        inst.wait_until(lambda s: s.get("cp_open") is True and s.get("cp_role") == "h2", desc="打开二级标题颜色选择器")
+        inst.click_hot("CpAlphaInput")
+        inst.wait_until(lambda s: s.get("cp_focus") == 2, desc="聚焦透明度数值输入框")
+        hwnd_cp = int(inst.snapshot()["hwnd"])
+        for _ in range(4):
+            user32.PostMessageW(hwnd_cp, 0x0100, 0x08, 1)
+            time.sleep(0.012)
+        for ch in "40":
+            user32.PostMessageW(hwnd_cp, WM_CHAR, ord(ch), 1)
+            time.sleep(0.018)
+        inst.click_hot("CpDone")
+        st_h2 = inst.wait_until(
+            lambda s: s.get("cp_open") is False and _hex_alpha((s.get("style_colors") or {}).get("h2")) == 40,
+            desc="点击完成提交并关闭颜色选择器",
+        )
+        assert _hex_alpha((st_h2.get("style_colors") or {}).get("h2")) == 40, f"透明度输入 40% 未应用：{st_h2.get('style_colors')}"
+
+        # 文字大小 / 页面背景透明度 / 卡片透明度滑块拖拽 → 保持自定义模式并持久化
+        inst.wheel_to_hot("StStyleSlider(0)")
+        inst.drag_hot("StStyleSlider(0)", 0.4, 0.8)
+        st_size = inst.wait_until(
+            lambda s: isinstance(s.get("style_text_size"), int) and 108 <= s.get("style_text_size") <= 112,
+            desc="拖拽文字大小滑块",
+        )
+        assert st_size.get("eff_text_size") == st_size.get("style_text_size"), "自定义模式下生效字号应等于原始字号"
+        disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert disk.get("style_text_size") == st_size.get("style_text_size"), f"config.json 未持久化 style_text_size：{disk.get('style_text_size')} vs {st_size.get('style_text_size')}"
+
+        inst.wheel_to_hot("StStyleSlider(1)")
+        inst.drag_hot("StStyleSlider(1)", 0.9, 0.6)
+        st_bg = inst.wait_until(
+            lambda s: isinstance(s.get("style_bg_alpha"), int) and 55 <= s.get("style_bg_alpha") <= 65,
+            desc="拖拽页面背景透明度滑块",
+        )
+        assert st_bg.get("eff_page_alpha") == st_bg.get("style_bg_alpha"), "自定义模式下生效页面透明度应等于原始值"
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("style_bg_alpha") == st_bg.get("style_bg_alpha"), "config.json 未持久化 style_bg_alpha"
+
+        inst.wheel_to_hot("StStyleSlider(2)")
+        inst.drag_hot("StStyleSlider(2)", 0.9, 0.4)
+        st_ca = inst.wait_until(
+            lambda s: isinstance(s.get("style_card_alpha"), int) and 35 <= s.get("style_card_alpha") <= 45,
+            desc="拖拽卡片透明度滑块",
+        )
+        assert st_ca.get("eff_card_alpha") == st_ca.get("style_card_alpha"), "自定义模式下生效卡片透明度应等于原始值"
+        assert json.loads(cfg_path.read_text(encoding="utf-8")).get("style_card_alpha") == st_ca.get("style_card_alpha"), "config.json 未持久化 style_card_alpha"
+
+        # 外部修改配置 + 重载：外观模式 / 明暗基准 / 自定义文字色 / 字号 / 透明度同步到运行态
+        raw_cfg_st = json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw_cfg_st.update(
+            {
+                "theme": "custom",
+                "custom_base": "dark",
+                "style_text_size": 95,
+                "style_bg_alpha": 80,
+                "style_card_alpha": 90,
+                "style_colors": {"body": "#112233FF", "accent": "#FF8800CC"},
+            }
+        )
+        cfg_path.write_text(json.dumps(raw_cfg_st, ensure_ascii=False), encoding="utf-8")
+        subprocess.run([str(p_port / "zhishi-calendar.exe"), "--reload"], cwd=str(p_port), check=True, timeout=10)
+        st_rl = inst.wait_until(
+            lambda s: s.get("app_mode") == "custom"
+            and s.get("custom_base") == "dark"
+            and s.get("dark") is True
+            and s.get("style_text_size") == 95
+            and s.get("style_bg_alpha") == 80
+            and s.get("style_card_alpha") == 90
+            and (s.get("style_colors") or {}).get("body") == "#112233FF",
+            desc="重载后外观模式 / 自定义色 / 字号 / 透明度同步到运行态",
+        )
+        assert st_rl.get("eff_text_size") == 95 and st_rl.get("eff_page_alpha") == 80 and st_rl.get("eff_card_alpha") == 90, (
+            f"重载后生效值异常：{st_rl.get('eff_text_size')}/{st_rl.get('eff_page_alpha')}/{st_rl.get('eff_card_alpha')}"
+        )
+        # style_colors 外部整表覆盖：此前的 h2 覆盖项应被清除（便于删键回到跟随主题）
+        assert (st_rl.get("style_colors") or {}) == {"body": "#112233FF", "accent": "#FF8800CC"}, (
+            f"style_colors 应整表覆盖为外部写入值：{st_rl.get('style_colors')}"
+        )
+
+        # 界面恢复默认：清除自定义角色色、三个滑块拖回 100%、切回浅色标准样式
+        def _clear_role(role_id: str) -> None:
+            idx = {"h1": 0, "h2": 1, "body": 2, "accent": 3, "special": 4, "muted": 5}[role_id]
+            inst.wheel_to_hot(f"StColorChip({idx})")
+            inst.click_hot(f"StColorChip({idx})")
+            inst.wait_until(lambda s: s.get("cp_open") is True and s.get("cp_role") == role_id, desc=f"打开 {role_id} 颜色选择器")
+            inst.click_hot("CpReset")
+            inst.wait_until(
+                lambda s: s.get("cp_open") is False and role_id not in (s.get("style_colors") or {}),
+                desc=f"清除 {role_id} 自定义色",
+            )
+
+        _clear_role("body")
+        _clear_role("accent")
+        inst.wheel_to_hot("StStyleSlider(0)")
+        inst.drag_hot("StStyleSlider(0)", 0.6, 0.4)
+        inst.wait_until(lambda s: s.get("style_text_size") == 100, desc="字号恢复 100%")
+        inst.wheel_to_hot("StStyleSlider(1)")
+        inst.drag_hot("StStyleSlider(1)", 0.5, 1.0)
+        inst.wait_until(lambda s: s.get("style_bg_alpha") == 100, desc="页面背景透明度恢复 100%")
+        inst.wheel_to_hot("StStyleSlider(2)")
+        inst.drag_hot("StStyleSlider(2)", 0.5, 1.0)
+        inst.wait_until(lambda s: s.get("style_card_alpha") == 100, desc="卡片透明度恢复 100%")
+        inst.wheel_to_hot("Theme(1)")
+        inst.click_hot("Theme(1)")
+        st_end = inst.wait_until(lambda s: s.get("app_mode") == "light" and s.get("dark") is False, desc="切回浅色标准样式")
+        disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert disk.get("theme") == "light", f"config.json 未保存 theme=light：{disk.get('theme')}"
+        assert not (disk.get("style_colors") or {}), f"config.json 仍残留自定义色：{disk.get('style_colors')}"
+        assert disk.get("style_text_size") == 100 and disk.get("style_bg_alpha") == 100 and disk.get("style_card_alpha") == 100, (
+            f"默认值未持久化：{disk.get('style_text_size')}/{disk.get('style_bg_alpha')}/{disk.get('style_card_alpha')}"
+        )
+        assert st_end.get("custom_items") == 0, f"恢复默认后自定义项计数应为 0：{st_end.get('custom_items')}"
+        inst.click_hot("StClose")
+        inst.wait_until(lambda s: not s.get("settings_open"), desc="关闭设置页")
+        ok("外观模式四态、颜色选择器（拖拽 / HEX / 透明度 / 跟随主题 / 完成）、字号与透明度滑块、重载同步与恢复默认全部通过")
+
+        # 20. AI 脚本 config set 控制外观：预设配色 / 液态玻璃 / 文字色 / 字号 / 透明度 / 背景图
+        begin("ai_appearance_config", "AI 脚本 config set 调整外观：预设/玻璃/文字色/字号/透明度/背景图，仅写样式项自动进入自定义并热更新")
+        run_py_script("config", "set", "accent_preset=ocean", "theme=dark", "glass=true")
+        inst.wait_until(
+            lambda s: s.get("accent_preset") == "ocean" and s.get("app_mode") == "dark" and s.get("glass") is True,
+            desc="AI 脚本切换预设配色 / 深色 / 液态玻璃",
+        )
+        run_py_script(
+            "config", "set",
+            'style_colors={"accent":"#FF8800"}',
+            "style_text_size=110",
+            "style_bg_alpha=85",
+            "style_card_alpha=90",
+        )
+        st_ai1 = inst.wait_until(
+            lambda s: s.get("app_mode") == "custom"
+            and s.get("custom_base") == "dark"
+            and s.get("dark") is True
+            and s.get("eff_text_size") == 110
+            and s.get("eff_page_alpha") == 85
+            and s.get("eff_card_alpha") == 90
+            and (s.get("style_colors") or {}).get("accent", "").upper().startswith("#FF8800"),
+            desc="AI 脚本只写样式项：自动进入自定义模式并生效",
+        )
+        disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert disk.get("theme") == "custom" and disk.get("custom_base") == "dark", (
+            f"脚本未把自动进入的 custom 模式写回磁盘：theme={disk.get('theme')} custom_base={disk.get('custom_base')}"
+        )
+        # style_colors 整表覆盖：新值替换旧值（accent 被移除）
+        run_py_script("config", "set", 'style_colors={"h2":"#3366FFCC"}')
+        inst.wait_until(
+            lambda s: (s.get("style_colors") or {}) == {"h2": "#3366FFCC"} and s.get("eff_text_size") == 110,
+            desc="AI 脚本整表覆盖 style_colors",
+        )
+        assert st_ai1.get("custom_items") == 4, f"自定义项计数应包含色卡+三项样式：{st_ai1.get('custom_items')}"
+        # 显式切回浅色 → 退出自定义，自定义项保留但不生效
+        run_py_script("config", "set", "theme=light")
+        inst.wait_until(
+            lambda s: s.get("app_mode") == "light"
+            and s.get("dark") is False
+            and s.get("eff_text_size") == 100
+            and s.get("eff_page_alpha") == 100
+            and s.get("eff_card_alpha") == 100
+            and s.get("style_text_size") == 110
+            and (s.get("style_colors") or {}) == {"h2": "#3366FFCC"},
+            desc="AI 脚本 theme=light 退出自定义且自定义项保留",
+        )
+        # 手改 JSON 只改卡片透明度（不改 theme）→ 运行时自动进入自定义（沿用浅色基准）
+        raw_ai = json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw_ai["theme"] = "light"
+        raw_ai["style_card_alpha"] = 70
+        cfg_path.write_text(json.dumps(raw_ai, ensure_ascii=False), encoding="utf-8")
+        subprocess.run([str(p_port / "zhishi-calendar.exe"), "--reload"], cwd=str(p_port), check=True, timeout=10)
+        inst.wait_until(
+            lambda s: s.get("app_mode") == "custom"
+            and s.get("custom_base") == "light"
+            and s.get("dark") is False
+            and s.get("eff_card_alpha") == 70
+            and s.get("eff_text_size") == 110,
+            desc="手改样式项后重载自动进入自定义模式",
+        )
+        # 再写一次样式项（自定义值为 75）→ 已处于 custom 不回退
+        run_py_script("config", "set", "style_bg_alpha=75")
+        inst.wait_until(
+            lambda s: s.get("app_mode") == "custom" and s.get("eff_page_alpha") == 75 and s.get("eff_card_alpha") == 70,
+            desc="自定义模式下追加样式项保持生效",
+        )
+        # 背景图 + 浓度（任意存在的绝对路径）
+        bg_ai = inst.work / "ai-bg.jpg"
+        shutil.copy2(ROOT / "docs" / "backgrounds" / "aurora-demo.jpg", bg_ai)
+        run_py_script("config", "set", "skin=custom", f"skin_file={bg_ai}", "skin_level_pct=80")
+        inst.wait_until(
+            lambda s: s.get("skin") == "custom"
+            and str(s.get("skin_file") or "").lower() == str(bg_ai).lower()
+            and s.get("skin_level_pct") == 80,
+            desc="AI 脚本设置自定义背景图与浓度",
+        )
+        # 恢复默认
+        run_py_script(
+            "config", "set",
+            "theme=light", "accent_preset=default", "glass=false", "skin=default",
+            "style_colors={}", "style_text_size=100", "style_bg_alpha=100", "style_card_alpha=100",
+            "skin_level_pct=50",
+        )
+        st_ai_end = inst.wait_until(
+            lambda s: s.get("app_mode") == "light"
+            and s.get("accent_preset") == "default"
+            and s.get("glass") is False
+            and s.get("skin") == "default"
+            and (s.get("style_colors") or {}) == {}
+            and s.get("eff_text_size") == 100
+            and s.get("eff_page_alpha") == 100
+            and s.get("eff_card_alpha") == 100
+            and s.get("custom_items") == 0,
+            desc="AI 脚本恢复默认外观",
+        )
+        assert st_ai_end.get("dark") is False, "恢复浅色后应为浅色"
+        ok("AI 脚本控制预设配色 / 液态玻璃 / 文字色 / 字号 / 透明度 / 背景图、自动进入自定义与恢复默认全部通过")
 
     except Exception as e:
         import traceback

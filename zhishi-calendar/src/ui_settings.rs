@@ -1,20 +1,21 @@
 //! 设置覆盖层：常规设置（布局 / 天气位置 / 外观 / 开机自启）与关于页。
 //! 固定头部之下为可滚动内容区；左右布局（横版）下保持横向宽度、常规与关于均分两列展示。
 
-use windows_canvas::{DrawingSession, Matrix3x2, Rect, Vector2};
+use windows_canvas::{ColorF, DrawingSession, Matrix3x2, Rect, Vector2};
 
 use crate::gfx::{fw, Painter, Ts, W_BOLD, W_NORMAL, W_SEMI};
 use crate::icons;
 use crate::interact::Hot;
 use crate::theme::*;
-use crate::ui::Ui;
+use crate::ui::{CpState, Ui};
 #[cfg(not(feature = "store"))]
 use crate::update::UpdateUi;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StTab {
     General,
-    Skin,
+    /// 外观（外观模式 + 预设颜色 / 文字 / 自定义背景图 / 材质 / 透明度）
+    Appearance,
     Features,
     About,
 }
@@ -56,6 +57,8 @@ pub struct Settings {
     pub auto_start: bool,
     /// 是否显示系统托盘图标
     pub tray_icon: bool,
+    /// 液态玻璃特效开关
+    pub glass: bool,
     /// 记事插件是否启用（设置→功能 开关显示）
     pub ev_on: bool,
     /// 记事插件状态说明（已加载 · 约 N KB / 未加载 · 0 占用）
@@ -87,6 +90,7 @@ impl Settings {
             chips: QUICK_CITIES.to_vec(),
             auto_start: true,
             tray_icon: true,
+            glass: false,
             ev_on: false,
             ev_mem: "未加载 · 0 占用".into(),
             ev_count: 0,
@@ -172,8 +176,28 @@ fn layout_card_h(p: &Painter, ui: &Ui, col_w: f32) -> f32 {
     pad + 26.0 + 8.0 + h + pad
 }
 
+/// 两张普通卡片（开机自动启动 / 显示托盘图标）的总高度
+fn gen_cards_regular_h(ui: &Ui) -> f32 {
+    card_h(ui) * 2.0 + card_gap(ui)
+}
+
+/// 竖版单列：「通用」区布局卡片的 y 偏移（相对通用区顶部 GEN_CARDS_2COL）
+fn layout_card_y_portrait(ui: &Ui) -> f32 {
+    GEN_CARDS_2COL + gen_cards_regular_h(ui) + card_gap(ui)
+}
+
+/// 竖版「通用」区（四张普通卡片 + 布局卡片）总高度
 fn gen_cards_h(p: &Painter, ui: &Ui, col_w: f32) -> f32 {
-    card_h(ui) * 3.0 + card_gap(ui) * 3.0 + layout_card_h(p, ui, col_w)
+    gen_cards_regular_h(ui) + card_gap(ui) + layout_card_h(p, ui, col_w)
+}
+
+/// 横版右列：布局卡片排在天气位置区（含城市搜索建议预留）下方 14px 处
+fn layout_y_land(st: &Settings) -> f32 {
+    let mut bottom = weather_end_y(st);
+    if st.mode == WxMode::City {
+        bottom = bottom.max(suggest_bottom(st, 0.0, true));
+    }
+    bottom + 14.0
 }
 
 /// 天气位置区（含城市搜索区）的高度
@@ -213,7 +237,7 @@ pub fn panel_height(p: &Painter, st: &Settings, ui: &Ui) -> f32 {
     };
     let content_h = match st.tab {
         StTab::General => general_content_h(p, st, ui, col_w),
-        StTab::Skin => skin_content_h(ui, col_w),
+        StTab::Appearance => ap_content_h(p, ui, pw),
         StTab::Features => features_content_h(p, st, ui, col_w),
         StTab::About => about_content_h(ui),
     };
@@ -228,13 +252,10 @@ pub fn panel_height(p: &Painter, st: &Settings, ui: &Ui) -> f32 {
 
 fn general_content_h(p: &Painter, st: &Settings, ui: &Ui, col_w: f32) -> f32 {
     if ui.landscape {
-        // 横版：左列通用，右列天气位置（两列顶部对齐）；天气列下方为两列搜索建议预留空间
-        let gen_h = GEN_CARDS_2COL + gen_cards_h(p, ui, col_w);
-        let mut wx_end = weather_end_y(st);
-        if st.mode == WxMode::City {
-            wx_end = wx_end.max(suggest_bottom(st, 0.0, true));
-        }
-        gen_h.max(wx_end)
+        // 横版：左列通用（四张卡片），右列天气位置 + 布局卡片（布局卡排在天气区与搜索建议预留空间下方）
+        let gen_h = GEN_CARDS_2COL + gen_cards_regular_h(ui);
+        let layout_end = layout_y_land(st) + layout_card_h(p, ui, col_w);
+        gen_h.max(layout_end)
     } else {
         // 竖版：通用在上，天气位置在下
         let w_off = weather_offset_1col(p, ui, col_w);
@@ -264,8 +285,9 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
     let pw = ui.panel_w();
     let ph = crate::ui::panel_height(p, ui);
     ui.add_hot(Hot::SettingsBg, 0.0, 0.0, pw, ph);
-    // 面板底色（与主面板同源：支持预设皮肤渐变与自定义图片皮肤背景，换肤即时预览）
-    crate::ui::draw_panel_backdrop(p, s, pw, ph);
+    // 面板底色（与主面板同源：支持预设颜色渐变与自定义背景图，实时预览；
+    // 「页面背景透明度」同样作用于设置页底板，使其透出桌面）
+    crate::ui::draw_settings_backdrop(p, s, pw, ph);
 
     let land = ui.landscape;
     let col_w = if land {
@@ -279,7 +301,7 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
     let view_h = (ph - HDR_H).max(1.0);
     let content_h = match st.tab {
         StTab::General => general_content_h(p, st, ui, col_w),
-        StTab::Skin => skin_content_h(ui, col_w),
+        StTab::Appearance => ap_content_h(p, ui, pw),
         StTab::Features => features_content_h(p, st, ui, col_w),
         StTab::About => about_content_h(ui),
     };
@@ -299,12 +321,13 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
                         draw_general_label(p, s, LABEL_TOP);
                         draw_general_cards(p, s, st, ui, 0.0, GEN_CARDS_2COL, col_w);
                     });
-                    // 右列：天气位置（含搜索建议与问号气泡）
+                    // 右列：天气位置（含搜索建议）+ 布局卡片 + 问号气泡
                     with_col(s, &tf0, ui, col2_x, y0, || {
                         draw_weather(p, s, st, ui, col_w, 0.0);
                         if st.mode == WxMode::City {
                             draw_city_suggest(p, s, st, ui, col_w, 0.0);
                         }
+                        draw_layout_card(p, s, ui, 0.0, layout_y_land(st), col_w);
                         draw_help_bubble(p, s, ui, 0.0);
                     });
                 } else {
@@ -312,6 +335,7 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
                     with_col(s, &tf0, ui, col1_x, y0, || {
                         draw_general_label(p, s, LABEL_TOP);
                         draw_general_cards(p, s, st, ui, 0.0, GEN_CARDS_2COL, col_w);
+                        draw_layout_card(p, s, ui, 0.0, layout_card_y_portrait(ui), col_w);
                     });
                     let w_off = weather_offset_1col(p, ui, col_w);
                     with_col(s, &tf0, ui, col1_x, y0, || {
@@ -332,18 +356,19 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
                     with_col(s, &tf0, ui, col1_x, y0, || draw_about_right(p, s, ui, col_w, 207.5, 422.0));
                 }
             }
-            StTab::Skin => {
-                if land {
-                    with_col(s, &tf0, ui, col1_x, y0, || {
-                        draw_skin_presets(p, s, ui, col_w, 0.0);
-                    });
-                    with_col(s, &tf0, ui, col2_x, y0, || draw_skin_custom_card(p, s, ui, col_w, LABEL_TOP));
-                } else {
-                    with_col(s, &tf0, ui, col1_x, y0, || {
-                        draw_skin_presets(p, s, ui, col_w, 0.0);
-                        let y_custom = skin_presets_h();
-                        draw_skin_custom_card(p, s, ui, col_w, y_custom);
-                    });
+            StTab::Appearance => {
+                let lay = ap_layout(p, ui, pw);
+                let fns: [fn(&Painter, &DrawingSession, &Ui, f32); 5] = [
+                    draw_ap_mode,
+                    draw_ap_text,
+                    draw_ap_bg,
+                    draw_ap_material,
+                    draw_ap_alpha,
+                ];
+                for (k, f) in fns.iter().enumerate() {
+                    let ((bx, ly), bw) = lay.blocks[k];
+                    let f = *f;
+                    with_col(s, &tf0, ui, bx, y0 + ly, || f(p, s, ui, bw));
                 }
             }
             StTab::Features => {
@@ -387,14 +412,25 @@ pub fn draw_settings(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
             draw_del_confirm(p, s, st, ui);
         }
     }
+
+    // 外观页颜色选择器浮层（最顶层，独立于滚动内容，位置按角色色块锚定）
+    if st.tab == StTab::Appearance {
+        if let Some(cp) = &ui.cp {
+            ui.hot_off.set((0.0, 0.0));
+            draw_color_picker(p, s, ui, cp, ph);
+            ui.hot_off.set((0.0, 0.0));
+        }
+    }
 }
 
 /// 在平移后的列坐标中绘制（内容坐标 → 屏幕），命中区同步偏移。
 fn with_col(s: &DrawingSession, tf: &Matrix3x2, ui: &Ui, x: f32, y0: f32, f: impl FnOnce()) {
     s.set_transform(&(Matrix3x2::translation(x, y0) * *tf));
     ui.hot_off.set((x, y0));
+    crate::ui::set_glass_offset(x, y0);
     f();
     ui.hot_off.set((0.0, 0.0));
+    crate::ui::set_glass_offset(0.0, 0.0);
     s.set_transform(tf);
 }
 
@@ -415,7 +451,12 @@ fn draw_header(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
 
     // 标签页
     let t_tab = Ts::new(12.5, W_SEMI, 0.0);
-    let tabs = [("常规设置", StTab::General), ("皮肤", StTab::Skin), ("功能", StTab::Features), ("关于", StTab::About)];
+    let tabs = [
+        ("常规设置", StTab::General),
+        ("外观", StTab::Appearance),
+        ("功能", StTab::Features),
+        ("关于", StTab::About),
+    ];
     let mut tx = 16.0f32;
     for (label, tab) in tabs {
         let tw = p.text_width(&t_tab, label);
@@ -497,10 +538,16 @@ fn draw_weather(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: 
         let checked = st.mode == *mode;
         ui.add_hot(Hot::Opt(*mode), x, y, cw, OPT_H);
         if checked {
-            p.fill_rrect(s, x, y, cw, OPT_H, 10.0, pal().opt_sel_bg);
+            if crate::ui::glass_enabled() {
+                crate::ui::fill_card(p, s, x, y, cw, OPT_H, 10.0);
+                let bg = pal().opt_sel_bg;
+                p.fill_rrect(s, x, y, cw, OPT_H, 10.0, windows_canvas::ColorF::new(bg.r, bg.g, bg.b, 0.55));
+            } else {
+                p.fill_rrect(s, x, y, cw, OPT_H, 10.0, pal().opt_sel_bg);
+            }
             p.inset_border(s, x, y, cw, OPT_H, 10.0, pal().accent_border_strong, 1.5);
         } else {
-            p.fill_rrect(s, x, y, cw, OPT_H, 10.0, pal().surface);
+            crate::ui::fill_card(p, s, x, y, cw, OPT_H, 10.0);
             p.inset_border(s, x, y, cw, OPT_H, 10.0, pal().line(0.06), 1.0);
         }
         draw_radio(p, s, x + 10.0, y + 10.0, checked);
@@ -524,7 +571,7 @@ fn draw_city_area(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w
     // 搜索框
     let (bx, by, bw, bh) = (0.0f32, CITY_SEARCH_Y + y_off, col_w, 32.0f32);
     ui.add_hot(Hot::StInput, bx, by, bw, bh);
-    p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().surface);
+    crate::ui::fill_card(p, s, bx, by, bw, bh, 8.0);
     if st.focus {
         p.stroke_rrect(s, bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, 9.0, pal().accent_ring, 2.0);
         p.stroke_rrect(s, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 7.5, pal().accent, 1.0);
@@ -588,7 +635,7 @@ fn draw_city_suggest(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, co
     };
     ui.add_hot(Hot::SgBox, sx, sy, sw, sh);
     p.shadow_rrect(s, sx, sy, sw, sh, 10.0, 14.0, 8.0, pal().pop_shadow());
-    p.fill_rrect(s, sx, sy, sw, sh, 10.0, pal().surface);
+    crate::ui::fill_card(p, s, sx, sy, sw, sh, 10.0);
     p.inset_border(s, sx, sy, sw, sh, 10.0, pal().line(0.07), 1.0);
     if list.is_empty() {
         let t_empty = Ts::new(12.0, W_NORMAL, 0.0);
@@ -615,7 +662,7 @@ fn draw_city_suggest(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, co
             ui.add_hot(Hot::SgItem(i), ix, iy, cw, item_h);
             let hv = ui.ham(Hot::SgItem(i));
             if hv > 0.001 {
-                p.fill_rrect(s, ix, iy, cw, item_h, 6.0, mix(pal().surface, pal().surface_hover, hv));
+                p.fill_rrect(s, ix, iy, cw, item_h, 6.0, pal().hover(0.06 * hv));
             }
             let ny = iy + 6.0;
             let nw = p.text(s, ix + 8.0, ny, &it.name, &t_name, pal().text);
@@ -633,7 +680,7 @@ fn draw_city_suggest(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, co
             ui.add_hot(Hot::SgItem(i), sx + 4.0, iy, sw - 8.0, item_h);
             let hv = ui.ham(Hot::SgItem(i));
             if hv > 0.001 {
-                p.fill_rrect(s, sx + 4.0, iy, sw - 8.0, item_h, 6.0, mix(pal().surface, pal().surface_hover, hv));
+                p.fill_rrect(s, sx + 4.0, iy, sw - 8.0, item_h, 6.0, pal().hover(0.06 * hv));
             }
             let ny = iy + 6.0;
             let nw = p.text(s, sx + 12.0, ny, &it.name, &t_name, pal().text);
@@ -662,185 +709,863 @@ fn draw_help_bubble(p: &Painter, s: &DrawingSession, ui: &Ui, y_off: f32) {
     // 气泡覆盖住下方卡片，悬停气泡本身保持问号状态
     ui.add_hot(Hot::Help, bx, hy + 14.0, bw, bh + 5.0);
     p.shadow_rrect(s, bx, by, bw, bh, 9.0, 12.0, 6.0, pal().pop_shadow());
-    p.fill_rrect(s, bx, by, bw, bh, 9.0, pal().surface);
+    crate::ui::fill_card(p, s, bx, by, bw, bh, 9.0);
     p.inset_border(s, bx, by, bw, bh, 9.0, pal().line(0.07), 1.0);
     p.text_wrap(s, bx + 11.0, by + 9.0, HELP_W - 22.0, HELP_TEXT, &t_pop, pal().text2, POP_LH);
 }
 
 // ---------------------------------------------------------------------------
-// 常规设置：通用（开机自启 / 外观 / 布局）
+// 设置→外观：外观模式 / 预设颜色 / 文字 / 自定义背景图 / 材质 / 透明度 + 颜色选择器
 // ---------------------------------------------------------------------------
 
-const SKIN_CARD_H: f32 = 78.0;
-const SKIN_CARD_GAP: f32 = 10.0;
-const SKIN_CUSTOM_CARD_H: f32 = 152.0;
+const AP_PAD_X: f32 = 12.0;
+const AP_TOP: f32 = 14.0;
+/// 分组标题占位（标题行 + 与卡片间距）
+const AP_LABEL_H: f32 = 21.0;
+const AP_GAP: f32 = 12.0;
+const AP_PAD_Y: f32 = 10.0;
+/// 卡片内分隔线占位（上 8 + 1px 线 + 下 8）
+const AP_DIV_H: f32 = 17.0;
+const AP_RADIUS: f32 = 10.0;
+const AP_TOG_H: f32 = 26.0;
+/// 滑块轨道可点击高度
+const AP_SLIDER_H: f32 = 24.0;
+const AP_SWATCH: f32 = 22.0;
+const AP_SWATCH_GAP: f32 = 8.0;
+const AP_GALLERY_H: f32 = 48.0;
+const AP_GALLERY_GAP: f32 = 8.0;
+const AP_COLOR_ROW_H: f32 = 42.0;
+/// 颜色选择器浮层尺寸（与 index.html 原型一致：宽 236，内容高度约 318）
+const CP_W: f32 = 236.0;
+const CP_H: f32 = 318.0;
 
-fn skin_presets_h() -> f32 {
-    // 小标题 + 2 行 3 列色卡 + 与下方自定义卡的间距
-    38.0 + SKIN_CARD_H * 2.0 + SKIN_CARD_GAP + 14.0
+const AP_PRESET_DESC: &str = "一键切换整套配色（面板底色 + 强调色），浅色 / 深色各自适配；自定义「强调文字」后以自定义为准";
+const AP_TEXT_SIZE_DESC: &str = "全局字体缩放 90%～115%，只影响文字大小";
+const AP_BG_HINT: &str = "点击 ＋ 添加图片，最多 6 张；点缩略图切换，右上角 × 删除";
+const AP_BG_DESC: &str = "0% 全磨砂淡化，100% 原图清晰；未添加图片时无效果";
+const AP_GLASS_DESC: &str = "所有卡片与面板呈现磨砂玻璃与高光质感";
+const AP_PAGE_ALPHA_DESC: &str = "整个页面底板（主界面与设置页）透出桌面的程度";
+const AP_CARD_ALPHA_DESC: &str = "页面上每个模块卡片底色的透明度；文字、图标与描边不受影响";
+
+fn ap_desc_ts() -> Ts {
+    Ts::new(11.0, W_NORMAL, 15.95)
 }
 
-fn skin_content_h(ui: &Ui, _col_w: f32) -> f32 {
-    if ui.landscape {
-        let left_end = 38.0 + SKIN_CARD_H * 2.0 + SKIN_CARD_GAP;
-        let right_end = LABEL_TOP + SKIN_CUSTOM_CARD_H;
-        left_end.max(right_end) + 12.0
-    } else {
-        skin_presets_h() + SKIN_CUSTOM_CARD_H + 6.0
-    }
+fn ap_desc_h(p: &Painter, text: &str, w: f32) -> f32 {
+    wrap_h(p, text, w, &ap_desc_ts(), 15.95)
 }
 
-fn draw_skin_presets(p: &Painter, s: &DrawingSession, ui: &Ui, col_w: f32, y0: f32) {
+/// 外观页卡片底色 + 1px 描边
+fn ap_card(p: &Painter, s: &DrawingSession, x: f32, y: f32, w: f32, h: f32) {
+    crate::ui::fill_card(p, s, x, y, w, h, AP_RADIUS);
+    p.inset_border(s, x, y, w, h, AP_RADIUS, pal().line(0.06), 1.0);
+}
+
+/// 卡片内分隔线（占位 AP_DIV_H = 17，线位于 y + 8）
+fn ap_div(p: &Painter, s: &DrawingSession, y: f32, w: f32) {
+    p.fill_rect(s, AP_PAD_X, y + 8.0, (w - AP_PAD_X * 2.0).max(0.0), 1.0, pal().line(0.055));
+}
+
+/// 分组标题（块顶部 y=0），可选右侧计数/说明
+fn ap_label(p: &Painter, s: &DrawingSession, text: &str, right: Option<&str>, w: f32) {
     let t_label = Ts::new(11.5, W_NORMAL, 0.0).ls(0.4);
-    p.text(s, 0.0, y0 + LABEL_TOP, "主题皮肤", &t_label, pal().text3);
-
-    let gap = SKIN_CARD_GAP;
-    let cw = (col_w - gap * 2.0) / 3.0;
-    let ch_card = SKIN_CARD_H;
-    let t_name = Ts::new(11.5, W_SEMI, 0.0);
-
-    for i in 0..6usize {
-        let col = i % 3;
-        let row = i / 3;
-        let cx = col as f32 * (cw + gap);
-        let cy = y0 + 38.0 + row as f32 * (ch_card + gap);
-        let selected = if i < 5 {
-            !is_custom_skin() && palette_skin_index() == i
-        } else {
-            is_custom_skin()
-        };
-        ui.add_hot(Hot::StSkin(i as u8), cx, cy, cw, ch_card);
-        let hv = ui.ham(Hot::StSkin(i as u8));
-        p.fill_rrect(s, cx, cy, cw, ch_card, 10.0, pal().surface);
-        let border = if selected {
-            pal().accent
-        } else {
-            mix(pal().line(0.08), pal().accent_text, hv * 0.5)
-        };
-        p.inset_border(s, cx, cy, cw, ch_card, 10.0, border, if selected { 2.0 } else { 1.0 });
-
-        let (px, py, pw, ph) = (cx + 6.0, cy + 6.0, cw - 12.0, 42.0);
-        if i < 5 {
-            let pp = preset_palette(i);
-            p.fill_rrect_linear(s, px, py, pw, ph, 6.0, 180.0, &[(0.0, pp.panel_top), (1.0, pp.panel_bottom)]);
-            // 模拟三个日历格（其中今日格用该皮肤强调色），直观展示皮肤调性
-            p.fill_rrect(s, px + 7.0, py + 21.0, 12.0, 13.0, 3.0, pp.accent);
-            p.fill_rrect(s, px + 23.0, py + 21.0, 12.0, 13.0, 3.0, pp.line(0.10));
-            p.fill_rrect(s, px + 39.0, py + 21.0, 12.0, 13.0, 3.0, pp.line(0.10));
-            p.fill_ellipse(s, px + pw - 14.0, py + 12.0, 3.5, 3.5, pp.accent);
-        } else {
-            let mut drew_thumb = false;
-            if let Some(bmp) = crate::ui::custom_skin_bitmap(s) {
-                let bw = bmp.width();
-                let bh = bmp.height();
-                if bw > 0.5 && bh > 0.5 {
-                    let sc = (pw / bw).max(ph / bh);
-                    let (dw, dh) = (bw * sc, bh * sc);
-                    let dest = Rect::from_xywh(px + (pw - dw) / 2.0, py + (ph - dh) / 2.0, dw, dh);
-                    let clip = Rect::from_xywh(px, py, pw, ph);
-                    s.with_clip(&clip, || s.draw_bitmap(&bmp, &dest, 1.0));
-                    drew_thumb = true;
-                }
-            }
-            if !drew_thumb {
-                p.fill_rrect_linear(s, px, py, pw, ph, 6.0, 180.0, &[
-                    (0.0, rgba(0xf7, 0xee, 0xe2, 1.0)),
-                    (1.0, rgba(0xe8, 0xd8, 0xc2, 1.0)),
-                ]);
-            }
-            // 右上角小角标「图」提示自定义类型（选中时改为勾选圆点）
-            p.fill_ellipse(s, px + pw - 11.0, py + 11.0, 7.0, 7.0, pal().accent);
-            if selected {
-                p.text_center(s, px + pw - 11.0, py + 4.2, "✓", &Ts::new(9.0, W_BOLD, 0.0), WHITE);
-            }
-        }
-
-        let label = if i < 5 { SKIN_PRESETS[i].1 } else { "自定义图片" };
-        p.text_center(s, cx + cw / 2.0, cy + 54.0, label, &t_name, if selected { pal().accent_text } else { pal().text });
+    p.text(s, 2.0, 0.0, text, &t_label, pal().text3);
+    if let Some(r) = right {
+        p.text_right(s, w - 2.0, 0.0, r, &t_label, pal().text3);
     }
 }
 
-fn draw_skin_custom_card(p: &Painter, s: &DrawingSession, ui: &Ui, col_w: f32, y0: f32) {
-    let y = y0;
-    p.fill_rrect(s, 0.0, y, col_w, SKIN_CUSTOM_CARD_H, 10.0, pal().surface);
-    p.inset_border(s, 0.0, y, col_w, SKIN_CUSTOM_CARD_H, 10.0, pal().line(0.06), 1.0);
+/// 通用滑块（文字大小 / 页面背景透明度 / 卡片透明度 / 背景图浓度共用）：
+/// 拖拽实时预览，松手提交保存；轨道几何按 kind 记入 `ui.style_tracks`。
+fn draw_ap_slider(p: &Painter, s: &DrawingSession, ui: &Ui, kind: u8, x0: f32, cy: f32, w: f32, frac: f32) {
+    ui.add_hot(Hot::StStyleSlider(kind), x0, cy - 12.0, w, 24.0);
+    let (ox, _oy) = ui.hot_off.get();
+    let mut tracks = ui.style_tracks.get();
+    tracks[kind as usize] = (ox + x0, w);
+    ui.style_tracks.set(tracks);
+    let track_h = 6.0f32;
+    p.fill_rrect(s, x0, cy - track_h / 2.0, w, track_h, track_h / 2.0, pal().line(0.12));
+    let frac = frac.clamp(0.0, 1.0);
+    let thumb_x = x0 + w * frac;
+    if thumb_x - x0 > 1.0 {
+        let fill_w = (thumb_x - x0).max(track_h);
+        p.fill_rrect(s, x0, cy - track_h / 2.0, fill_w, track_h, track_h / 2.0, pal().accent);
+    }
+    let hov = ui.ham(Hot::StStyleSlider(kind));
+    let r = 8.0 + hov;
+    p.fill_ellipse(s, thumb_x, cy + 1.0, r + 1.5, r + 1.5, pal().shadow(0.16));
+    p.fill_ellipse(s, thumb_x, cy, r, r, WHITE);
+    p.stroke_circle(s, thumb_x, cy, r - 0.5, pal().accent, 2.0);
+}
 
-    let t_title = Ts::new(13.0, W_SEMI, 0.0);
-    let t_desc = Ts::new(11.0, W_NORMAL, 0.0);
-    p.text(s, 14.0, y + 14.0, "自定义皮肤图片", &t_title, pal().text);
+/// 滑块块高度：标题行 18 + 间距 4 + 滑轨区 24 + 间距 4 + 说明
+fn ap_slider_block_h(p: &Painter, desc: &str, inner: f32) -> f32 {
+    18.0 + 4.0 + AP_SLIDER_H + 4.0 + ap_desc_h(p, desc, inner)
+}
 
-    // 上传按钮
-    let (uw, uh) = (88.0f32, 28.0f32);
-    let ux = col_w - 12.0 - uw;
-    let uy = y + 10.0;
-    ui.add_hot(Hot::StSkinUpload, ux, uy, uw, uh);
-    let uhv = ui.ham(Hot::StSkinUpload);
-    p.fill_rrect(s, ux, uy, uw, uh, uh / 2.0, mix(pal().accent, pal().accent_hover, uhv));
-    p.text_center(s, ux + uw / 2.0, uy + (uh - p.text_height(&Ts::new(11.5, W_SEMI, 0.0))) / 2.0, "上传图片…", &Ts::new(11.5, W_SEMI, 0.0), WHITE);
+/// 绘制一个滑块块（标题 + 数值 + 滑块 + 说明），返回占用高度。
+fn draw_ap_slider_block(
+    p: &Painter,
+    s: &DrawingSession,
+    ui: &Ui,
+    x0: f32,
+    y: f32,
+    inner: f32,
+    kind: u8,
+    label: &str,
+    value: &str,
+    frac: f32,
+    desc: &str,
+) -> f32 {
+    let t_lab = Ts::new(12.5, W_SEMI, 0.0);
+    let t_val = Ts::new(11.0, W_NORMAL, 0.0).tab();
+    p.text(s, x0, y, label, &t_lab, pal().text);
+    p.text_right(s, x0 + inner, y + 1.5, value, &t_val, pal().accent_text);
+    let cy = y + 18.0 + 4.0 + AP_SLIDER_H / 2.0;
+    draw_ap_slider(p, s, ui, kind, x0, cy, inner, frac);
+    let dy = y + 18.0 + 4.0 + AP_SLIDER_H + 4.0;
+    let h = p.text_wrap(s, x0, dy, inner, desc, &ap_desc_ts(), pal().text3, 15.95);
+    dy + h - y
+}
 
-    // 当前图片状态 / 文件名（优先展示上传错误提示，并对超长文本做省略号截断防止溢出卡片）
-    let max_tw = col_w - 28.0;
-    let fit = |txt: &str| -> String {
-        if p.text_width(&t_desc, txt) <= max_tw {
-            return txt.to_string();
-        }
-        let mut out = String::new();
-        for ch in txt.chars() {
-            let cand = format!("{out}{ch}…");
-            if p.text_width(&t_desc, &cand) > max_tw {
-                break;
-            }
-            out.push(ch);
-        }
-        format!("{out}…")
-    };
-    if let Some(err) = &ui.skin_err {
-        let txt = fit(&format!("上传未成功：{err}（窗口会保持打开，可重新选择）"));
-        p.text(s, 14.0, y + 46.0, &txt, &t_desc, pal().rest);
+// ---------- 块高度 ----------
+
+fn ap_mode_card_h(p: &Painter, w: f32) -> f32 {
+    let inner = w - AP_PAD_X * 2.0;
+    AP_PAD_Y
+        + AP_TOG_H
+        + 7.0
+        + ap_desc_h(p, &crate::theme::app_mode_desc(), inner)
+        + AP_DIV_H
+        + 18.0
+        + 4.0
+        + AP_SWATCH
+        + 4.0
+        + ap_desc_h(p, AP_PRESET_DESC, inner)
+        + AP_PAD_Y
+}
+
+fn ap_mode_block_h(p: &Painter, w: f32) -> f32 {
+    AP_LABEL_H + ap_mode_card_h(p, w)
+}
+
+fn ap_text_card_h(p: &Painter, w: f32) -> f32 {
+    let inner = w - AP_PAD_X * 2.0;
+    let rows_h = crate::theme::ROLE_COUNT as f32 * AP_COLOR_ROW_H + (crate::theme::ROLE_COUNT as f32 - 1.0);
+    AP_PAD_Y + rows_h + AP_DIV_H + ap_slider_block_h(p, AP_TEXT_SIZE_DESC, inner) + AP_PAD_Y
+}
+
+fn ap_text_block_h(p: &Painter, w: f32) -> f32 {
+    AP_LABEL_H + ap_text_card_h(p, w)
+}
+
+fn ap_gallery_rows(n: usize) -> usize {
+    let slots = n.min(crate::theme::MAX_SKIN_IMAGES) + usize::from(n < crate::theme::MAX_SKIN_IMAGES);
+    if slots == 0 {
+        1
     } else {
-        match custom_skin_file() {
-            Some(path) => {
-                let fname = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-                let loaded = crate::ui::custom_skin_bitmap(s).is_some();
-                let (txt, col) = if loaded {
-                    (format!("当前图片：{fname}"), pal().text2)
-                } else {
-                    (format!("图片读取失败（可能损坏或编码不支持）：{fname}"), pal().rest)
-                };
-                p.text(s, 14.0, y + 46.0, &fit(&txt), &t_desc, col);
-            }
-            None => {
-                p.text(s, 14.0, y + 46.0, "支持 PNG / JPG / BMP / WebP 等格式，图片会复制到数据目录", &t_desc, pal().text3);
-            }
-        }
-    }
-
-    // 图片浓度档位（数值越大图片越清晰，底衬越薄）
-    p.text(s, 14.0, y + 76.0, "背景图浓度（越高越鲜艳，越低文字越醒目）", &t_desc, pal().text3);
-    let cur_lv = crate::ui::skin_level() as usize;
-    let bw_total = col_w - 28.0;
-    let gap = 6.0f32;
-    let bw = (bw_total - gap * 4.0) / 5.0;
-    let by = y + 98.0;
-    let bh = 28.0f32;
-    let t_lv = Ts::new(11.0, W_SEMI, 0.0);
-    for i in 0..5usize {
-        let bx = 14.0 + i as f32 * (bw + gap);
-        ui.add_hot(Hot::StSkinLevel(i as u8), bx, by, bw, bh);
-        let on = cur_lv == i;
-        let hv = ui.ham(Hot::StSkinLevel(i as u8));
-        let bg = if on {
-            pal().accent_soft
-        } else {
-            mix(pal().chip_bg, pal().hover(0.06), hv)
-        };
-        p.fill_rrect(s, bx, by, bw, bh, 7.0, bg);
-        p.inset_border(s, bx, by, bw, bh, 7.0, if on { pal().accent_border_strong } else { pal().line(0.05) }, 1.0);
-        let txt = SKIN_LEVEL_LABELS[i];
-        let tw = p.text_width(&t_lv, txt);
-        p.text(s, bx + (bw - tw) / 2.0, by + (bh - p.text_height(&t_lv)) / 2.0, txt, &t_lv, if on { pal().accent_text } else { pal().text2 });
+        slots.div_ceil(3)
     }
 }
+
+fn ap_bg_card_h(p: &Painter, ui: &Ui, w: f32) -> f32 {
+    let inner = w - AP_PAD_X * 2.0;
+    let rows = ap_gallery_rows(crate::theme::skin_gallery().len()) as f32;
+    let gal_h = rows * AP_GALLERY_H + (rows - 1.0).max(0.0) * AP_GALLERY_GAP;
+    let err_h = if ui.skin_err.is_some() { 4.0 + 16.0 } else { 0.0 };
+    AP_PAD_Y
+        + gal_h
+        + 8.0
+        + ap_desc_h(p, AP_BG_HINT, inner)
+        + err_h
+        + AP_DIV_H
+        + ap_slider_block_h(p, AP_BG_DESC, inner)
+        + AP_PAD_Y
+}
+
+fn ap_bg_block_h(p: &Painter, ui: &Ui, w: f32) -> f32 {
+    AP_LABEL_H + ap_bg_card_h(p, ui, w)
+}
+
+fn ap_material_card_h(p: &Painter, w: f32) -> f32 {
+    let inner = w - AP_PAD_X * 2.0;
+    let desc_h = ap_desc_h(p, AP_GLASS_DESC, inner - 52.0);
+    let row_h = (17.0 + 2.0 + desc_h).max(22.0);
+    AP_PAD_Y + row_h + AP_PAD_Y
+}
+
+fn ap_material_block_h(p: &Painter, w: f32) -> f32 {
+    AP_LABEL_H + ap_material_card_h(p, w)
+}
+
+fn ap_alpha_card_h(p: &Painter, w: f32) -> f32 {
+    let inner = w - AP_PAD_X * 2.0;
+    AP_PAD_Y
+        + ap_slider_block_h(p, AP_PAGE_ALPHA_DESC, inner)
+        + AP_DIV_H
+        + ap_slider_block_h(p, AP_CARD_ALPHA_DESC, inner)
+        + AP_PAD_Y
+}
+
+fn ap_alpha_block_h(p: &Painter, w: f32) -> f32 {
+    AP_LABEL_H + ap_alpha_card_h(p, w)
+}
+
+/// 外观页布局：5 个块（外观模式 / 文字 / 自定义背景图 / 材质 / 透明度）的 (x, y) 与宽度，
+/// 以及内容总高度。竖版单列依次堆叠；横版外观模式跨两列，其余两两成行。
+struct ApLayout {
+    blocks: [((f32, f32), f32); 5],
+    content_h: f32,
+}
+
+fn ap_layout(p: &Painter, ui: &Ui, pw: f32) -> ApLayout {
+    if ui.landscape {
+        let col_w = (pw - PAD_X * 2.0 - COL_GAP) / 2.0;
+        let sw = pw - PAD_X * 2.0;
+        let x1 = PAD_X;
+        let x2 = PAD_X + col_w + COL_GAP;
+        let mode = ((x1, AP_TOP), sw);
+        let y2 = AP_TOP + ap_mode_block_h(p, sw) + AP_GAP;
+        let h_text = ap_text_block_h(p, col_w);
+        let h_bg = ap_bg_block_h(p, ui, col_w);
+        let text = ((x1, y2), col_w);
+        let bg = ((x2, y2), col_w);
+        let y3 = y2 + h_text.max(h_bg) + AP_GAP;
+        let h_mat = ap_material_block_h(p, col_w);
+        let h_alpha = ap_alpha_block_h(p, col_w);
+        let mat = ((x1, y3), col_w);
+        let alpha = ((x2, y3), col_w);
+        let content_h = y3 + h_mat.max(h_alpha) + 10.0;
+        ApLayout {
+            blocks: [mode, text, bg, mat, alpha],
+            content_h,
+        }
+    } else {
+        let w = pw - PAD_X * 2.0;
+        let x = PAD_X;
+        let mut y = AP_TOP;
+        let mode = ((x, y), w);
+        y += ap_mode_block_h(p, w) + AP_GAP;
+        let text = ((x, y), w);
+        y += ap_text_block_h(p, w) + AP_GAP;
+        let bg = ((x, y), w);
+        y += ap_bg_block_h(p, ui, w) + AP_GAP;
+        let mat = ((x, y), w);
+        y += ap_material_block_h(p, w) + AP_GAP;
+        let alpha = ((x, y), w);
+        y += ap_alpha_block_h(p, w) + 10.0;
+        ApLayout {
+            blocks: [mode, text, bg, mat, alpha],
+            content_h: y,
+        }
+    }
+}
+
+fn ap_content_h(p: &Painter, ui: &Ui, pw: f32) -> f32 {
+    ap_layout(p, ui, pw).content_h
+}
+
+// ---------- 块 1：外观模式 + 预设颜色 ----------
+
+fn draw_seg4(
+    p: &Painter,
+    s: &DrawingSession,
+    ui: &Ui,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    labels: [&str; 4],
+    current: u8,
+    hot: impl Fn(u8) -> Hot,
+) {
+    let gap = 4.0f32;
+    let seg_w = (w - gap * 3.0) / 4.0;
+    for (i, label) in labels.iter().enumerate() {
+        let idx = i as u8;
+        let bx = x + i as f32 * (seg_w + gap);
+        let hh = hot(idx);
+        ui.add_hot(hh, bx, y, seg_w, h);
+        let active = current == idx;
+        let hv = if active { 0.0 } else { ui.ham(hh) };
+        if active {
+            p.fill_rrect(s, bx, y, seg_w, h, 7.0, pal().accent);
+        } else {
+            p.fill_rrect(s, bx, y, seg_w, h, 7.0, mix(pal().chip_soft, pal().chip_soft_hover, hv));
+        }
+        let ts = Ts::new(11.5, if active { W_SEMI } else { W_NORMAL }, 0.0);
+        let tw = p.text_width(&ts, label);
+        let th = p.text_height(&ts);
+        let col = if active { WHITE } else { mix(pal().text2, pal().text, hv) };
+        p.text(s, bx + (seg_w - tw) / 2.0, y + (h - th) / 2.0, label, &ts, col);
+    }
+}
+
+/// 当前是否以自定义强调色覆盖了预设颜色
+fn ap_accent_overridden() -> bool {
+    crate::theme::custom_on() && crate::theme::role_color(crate::theme::ROLE_ACCENT).is_some()
+}
+
+fn draw_ap_mode(p: &Painter, s: &DrawingSession, ui: &Ui, w: f32) {
+    ap_label(p, s, "外观模式", None, w);
+    let y = AP_LABEL_H;
+    let card_h = ap_mode_card_h(p, w);
+    ap_card(p, s, 0.0, y, w, card_h);
+    let x0 = AP_PAD_X;
+    let inner = w - AP_PAD_X * 2.0;
+    let mut cy = y + AP_PAD_Y;
+
+    draw_seg4(p, s, ui, x0, cy, inner, AP_TOG_H, ["自动", "浅色", "深色", "自定义"], ui.theme, |i| Hot::Theme(i));
+    cy += AP_TOG_H + 7.0;
+
+    let desc = crate::theme::app_mode_desc();
+    cy += p.text_wrap(s, x0, cy, inner, &desc, &ap_desc_ts(), pal().text3, 15.95);
+    ap_div(p, s, cy, w);
+    cy += AP_DIV_H;
+
+    // 预设颜色标题行
+    let t_lab = Ts::new(12.5, W_SEMI, 0.0);
+    let t_val = Ts::new(11.0, W_NORMAL, 0.0);
+    p.text(s, x0, cy, "预设颜色", &t_lab, pal().text);
+    let name = if ap_accent_overridden() {
+        "自定义".to_string()
+    } else {
+        crate::theme::accent_preset_name(crate::theme::accent_preset_index()).to_string()
+    };
+    p.text_right(s, x0 + inner, cy + 1.5, &name, &t_val, pal().accent_text);
+    cy += 18.0 + 4.0;
+
+    // 9 个预设色点
+    let overridden = ap_accent_overridden();
+    let cur_preset = crate::theme::accent_preset_index();
+    for i in 0..crate::theme::SKIN_PRESETS.len() {
+        let cx = x0 + i as f32 * (AP_SWATCH + AP_SWATCH_GAP) + AP_SWATCH / 2.0;
+        let cyc = cy + AP_SWATCH / 2.0;
+        let hot = Hot::StAccent(i as u8);
+        ui.add_hot(hot, cx - 13.0, cyc - 13.0, 26.0, 26.0);
+        let hv = ui.ham(hot);
+        let col = crate::theme::preset_palette(i).accent;
+        let col = ColorF::new(col.r, col.g, col.b, 1.0);
+        let r = 11.0 + 1.2 * hv;
+        let selected = !overridden && cur_preset == i;
+        p.fill_ellipse(s, cx, cyc, r, r, col);
+        p.stroke_circle(s, cx, cyc, r - 0.4, rgba(0, 0, 0, 0.10), 1.0);
+        if selected {
+            p.stroke_circle(s, cx, cyc, r + 3.0, col, 2.0);
+            let t_chk = Ts::new(11.0, W_BOLD, 0.0);
+            let ch = p.text_height(&t_chk);
+            p.text_center(s, cx, cyc - ch / 2.0, "✓", &t_chk, WHITE);
+        }
+    }
+    cy += AP_SWATCH + 4.0;
+
+    p.text_wrap(s, x0, cy, inner, AP_PRESET_DESC, &ap_desc_ts(), pal().text3, 15.95);
+}
+
+// ---------- 块 2：文字（6 类角色色块 + 文字大小） ----------
+
+/// 角色色块标签：自定义时显示 HEX（透明度 < 100% 时追加 " · NN%"），否则「跟随主题」
+fn ap_chip_label(col: &crate::theme::RoleColor, custom: bool) -> String {
+    if !custom {
+        return "跟随主题".to_string();
+    }
+    let hex = col.to_hex6();
+    if col.a < 254 {
+        format!("{hex} · {}%", (col.a as f32 / 255.0 * 100.0).round() as u32)
+    } else {
+        hex
+    }
+}
+
+fn draw_ap_text(p: &Painter, s: &DrawingSession, ui: &Ui, w: f32) {
+    ap_label(p, s, "文字", None, w);
+    let y = AP_LABEL_H;
+    let card_h = ap_text_card_h(p, w);
+    ap_card(p, s, 0.0, y, w, card_h);
+    let x0 = AP_PAD_X;
+    let inner = w - AP_PAD_X * 2.0;
+
+    let t_name = Ts::new(12.5, W_SEMI, 0.0);
+    let t_desc = Ts::new(10.5, W_NORMAL, 0.0);
+    let t_chip = Ts::new(11.5, W_NORMAL, 0.0).tab();
+    let rows_top = y + AP_PAD_Y;
+    for i in 0..crate::theme::ROLE_COUNT {
+        let ry = rows_top + i as f32 * (AP_COLOR_ROW_H + 1.0);
+        if i > 0 {
+            p.fill_rect(s, x0, ry - 1.0, inner, 1.0, pal().line(0.055));
+        }
+        let (col, custom) = crate::theme::role_display(i);
+        let label = ap_chip_label(&col, custom);
+        let tw = p.text_width(&t_chip, &label);
+        let cw = 5.0 + 18.0 + 6.0 + tw + 8.0;
+        let ch = 28.0;
+        let cx = x0 + inner - cw;
+        let cy = ry + (AP_COLOR_ROW_H - ch) / 2.0;
+        let hot = Hot::StColorChip(i as u8);
+        ui.add_hot(hot, cx, cy, cw, ch);
+        let hv = ui.ham(hot);
+        let (ox, oy) = ui.hot_off.get();
+        let mut rects = ui.chip_rects.get();
+        rects[i] = (ox + cx, oy + cy, cw, ch);
+        ui.chip_rects.set(rects);
+
+        // 左侧：角色名称 + 说明（可用宽度 = 色块左侧留 10px）
+        let text_max = (cx - x0 - 10.0).max(20.0);
+        p.text(s, x0, ry + 4.0, crate::theme::ROLE_NAMES[i], &t_name, pal().text);
+        p.text_trim(s, x0, ry + 21.0, text_max, crate::theme::ROLE_DESCS[i], &t_desc, pal().text3);
+
+        // 右侧色块
+        let bg = crate::ui::card_surface(crate::theme::eff_card_alpha_f());
+        p.fill_rrect(s, cx, cy, cw, ch, 7.0, bg);
+        let border = if hv > 0.001 { pal().accent } else { pal().line(0.08) };
+        p.inset_border(s, cx, cy, cw, ch, 7.0, border, 1.0);
+        p.fill_rrect(s, cx + 5.0, cy + 5.0, 18.0, 18.0, 4.0, col.to_colorf());
+        p.inset_border(s, cx + 5.0, cy + 5.0, 18.0, 18.0, 4.0, black(0.14), 1.0);
+        let th = p.text_height(&t_chip);
+        p.text(s, cx + 5.0 + 18.0 + 6.0, cy + (ch - th) / 2.0, &label, &t_chip, mix(pal().text2, pal().text, hv));
+    }
+
+    let rows_h = crate::theme::ROLE_COUNT as f32 * AP_COLOR_ROW_H + (crate::theme::ROLE_COUNT as f32 - 1.0);
+    let mut cy = rows_top + rows_h;
+    ap_div(p, s, cy, w);
+    cy += AP_DIV_H;
+    let pct = crate::theme::eff_text_size();
+    let frac = (pct as f32 - 90.0) / 25.0;
+    draw_ap_slider_block(p, s, ui, x0, cy, inner, 0, "文字大小", &format!("{pct}%"), frac, AP_TEXT_SIZE_DESC);
+}
+
+// ---------- 块 3：自定义背景图（图库 + 浓度） ----------
+
+/// 圆角缩略图（cover 裁切；无图 / 解码失败时显示暖色占位渐变）
+fn ap_draw_thumb(p: &Painter, s: &DrawingSession, path: &std::path::Path, px: f32, py: f32, pw: f32, ph: f32) {
+    let mut drew = false;
+    if let Some(bmp) = crate::ui::skin_image_bitmap(s, path) {
+        let bw = bmp.width();
+        let bh = bmp.height();
+        if bw > 0.5 && bh > 0.5 {
+            let sc = (pw / bw).max(ph / bh);
+            let (dw, dh) = (bw * sc, bh * sc);
+            let dest = Rect::from_xywh(px + (pw - dw) / 2.0, py + (ph - dh) / 2.0, dw, dh);
+            let clip = Rect::from_xywh(px, py, pw, ph);
+            s.with_clip(&clip, || s.draw_bitmap(&bmp, &dest, 1.0));
+            drew = true;
+        }
+    }
+    if !drew {
+        p.fill_rrect_linear(
+            s,
+            px,
+            py,
+            pw,
+            ph,
+            8.0,
+            180.0,
+            &[
+                (0.0, rgba(0xf7, 0xee, 0xe2, 1.0)),
+                (1.0, rgba(0xe8, 0xd8, 0xc2, 1.0)),
+            ],
+        );
+    }
+}
+
+fn draw_ap_bg(p: &Painter, s: &DrawingSession, ui: &Ui, w: f32) {
+    let images = crate::theme::skin_gallery();
+    let n = images.len().min(crate::theme::MAX_SKIN_IMAGES);
+    let max_n = crate::theme::MAX_SKIN_IMAGES;
+    ap_label(p, s, "自定义背景图", Some(&format!("{n}/{max_n}")), w);
+    let y = AP_LABEL_H;
+    let card_h = ap_bg_card_h(p, ui, w);
+    ap_card(p, s, 0.0, y, w, card_h);
+
+    let x0 = AP_PAD_X;
+    let inner = w - AP_PAD_X * 2.0;
+    let cw = (inner - AP_GALLERY_GAP * 2.0) / 3.0;
+    let ch = AP_GALLERY_H;
+    let gal_top = y + AP_PAD_Y;
+    let active_path = if crate::theme::is_custom_skin() {
+        crate::theme::custom_skin_file()
+    } else {
+        None
+    };
+
+    // 图库缩略图
+    for idx in 0..n {
+        let col = idx % 3;
+        let row = idx / 3;
+        let cx = x0 + col as f32 * (cw + AP_GALLERY_GAP);
+        let cy = gal_top + row as f32 * (ch + AP_GALLERY_GAP);
+        let selected = active_path.as_deref() == Some(images[idx].as_path());
+        let hot = Hot::StSkinPick(idx as u8);
+        ui.add_hot(hot, cx, cy, cw, ch);
+        let hv = ui.ham(hot);
+        ap_draw_thumb(p, s, &images[idx], cx, cy, cw, ch);
+        // 圆角描边：选中 2px 强调色描边；悬停淡强调色；否则 1px 淡黑边
+        if selected {
+            p.inset_border(s, cx, cy, cw, ch, 8.0, pal().accent, 2.0);
+        } else {
+            let bc = mix(rgba(0, 0, 0, 0.08), pal().accent_text, hv * 0.6);
+            p.inset_border(s, cx, cy, cw, ch, 8.0, bc, 1.0);
+        }
+        if selected {
+            let ccx = cx + 4.0 + 8.0;
+            let ccy = cy + ch - 4.0 - 8.0;
+            p.fill_ellipse(s, ccx, ccy, 8.0, 8.0, pal().accent);
+            let t_chk = Ts::new(10.0, W_BOLD, 0.0);
+            let th = p.text_height(&t_chk);
+            p.text_center(s, ccx, ccy - th / 2.0, "✓", &t_chk, WHITE);
+        }
+        // 右上角删除按钮（圆形 ×，热区放大到 24×24）
+        let del_hot = Hot::StSkinDelete(idx as u8);
+        let (dx, dy, ds) = (cx + cw - 4.0, cy + 4.0, 18.0);
+        ui.add_hot(del_hot, dx - 3.0, dy - 3.0, 24.0, 24.0);
+        let dhv = ui.ham(del_hot);
+        let dcol = mix(rgba(0x1f, 0x23, 0x29, 0.95), rgba(0xd6, 0x3c, 0x36, 0.98), dhv);
+        p.fill_ellipse(s, dx, dy, ds / 2.0, ds / 2.0, dcol);
+        p.icon(s, &icons::CLOSE, dx - 4.5, dy - 4.5, 9.0, WHITE);
+    }
+
+    // 未满 6 张：末尾显示「添加」虚线格（＋）
+    if n < max_n {
+        let idx = n;
+        let col = idx % 3;
+        let row = idx / 3;
+        let cx = x0 + col as f32 * (cw + AP_GALLERY_GAP);
+        let cy = gal_top + row as f32 * (ch + AP_GALLERY_GAP);
+        let hot = Hot::StSkinUpload;
+        ui.add_hot(hot, cx, cy, cw, ch);
+        let hv = ui.ham(hot);
+        p.fill_rrect(s, cx, cy, cw, ch, 8.0, mix(pal().hover(0.025), pal().hover(0.055), hv));
+        let stroke = mix(mix(pal().line(0.18), pal().text3, 0.0), pal().accent_text, hv * 0.85);
+        p.stroke_rrect(s, cx + 0.75, cy + 0.75, cw - 1.5, ch - 1.5, 7.25, stroke, 1.5);
+        let pc = mix(pal().text3, pal().accent_text, hv);
+        let (pcx, pcy) = (cx + cw / 2.0, cy + ch / 2.0);
+        p.fill_rrect(s, pcx - 9.0, pcy - 1.2, 18.0, 2.4, 1.2, pc);
+        p.fill_rrect(s, pcx - 1.2, pcy - 9.0, 2.4, 18.0, 1.2, pc);
+    }
+
+    let rows = ap_gallery_rows(n) as f32;
+    let gal_bottom = gal_top + rows * ch + (rows - 1.0).max(0.0) * AP_GALLERY_GAP;
+    let mut cy = gal_bottom + 8.0;
+    cy += p.text_wrap(s, x0, cy, inner, AP_BG_HINT, &ap_desc_ts(), pal().text3, 15.95);
+    if let Some(err) = &ui.skin_err {
+        cy += 4.0;
+        p.text_trim(s, x0, cy, inner, &format!("添加失败：{err}"), &ap_desc_ts(), pal().rest);
+        cy += 16.0;
+    }
+    ap_div(p, s, cy, w);
+    cy += AP_DIV_H;
+    let pct = crate::ui::skin_level_pct();
+    draw_ap_slider_block(
+        p,
+        s,
+        ui,
+        x0,
+        cy,
+        inner,
+        3,
+        "背景图浓度",
+        &format!("{pct}%"),
+        pct as f32 / 100.0,
+        AP_BG_DESC,
+    );
+}
+
+// ---------- 块 4：材质（液态玻璃） ----------
+
+fn draw_ap_material(p: &Painter, s: &DrawingSession, ui: &Ui, w: f32) {
+    ap_label(p, s, "材质", None, w);
+    let y = AP_LABEL_H;
+    let card_h = ap_material_card_h(p, w);
+    ap_card(p, s, 0.0, y, w, card_h);
+    let x0 = AP_PAD_X;
+    let inner = w - AP_PAD_X * 2.0;
+    let row_y = y + AP_PAD_Y;
+
+    ui.add_hot(Hot::Glass, x0, row_y, inner, card_h - AP_PAD_Y * 2.0);
+    let hv = ui.ham(Hot::Glass);
+    let t_title = Ts::new(12.5, W_SEMI, 0.0);
+    p.text(s, x0, row_y, "液态玻璃", &t_title, pal().text);
+    p.text_wrap(s, x0, row_y + 19.0, inner - 52.0, AP_GLASS_DESC, &ap_desc_ts(), pal().text3, 15.95);
+    let (tw, th) = (40.0f32, 22.0f32);
+    let tx = x0 + inner - tw;
+    let ty = row_y + (card_h - AP_PAD_Y * 2.0 - th) / 2.0;
+    let on = ui.glass;
+    let track = if on { mix(pal().accent, pal().accent_hover, hv) } else { mix(pal().toggle_off, pal().text3, hv * 0.25) };
+    p.fill_rrect(s, tx, ty, tw, th, 11.0, track);
+    let kx = if on { tx + tw - 11.0 } else { tx + 11.0 };
+    p.fill_ellipse(s, kx, ty + th / 2.0, 8.0, 8.0, WHITE);
+}
+
+// ---------- 块 5：透明度（页面背景 + 卡片） ----------
+
+fn draw_ap_alpha(p: &Painter, s: &DrawingSession, ui: &Ui, w: f32) {
+    ap_label(p, s, "透明度", None, w);
+    let y = AP_LABEL_H;
+    let card_h = ap_alpha_card_h(p, w);
+    ap_card(p, s, 0.0, y, w, card_h);
+    let x0 = AP_PAD_X;
+    let inner = w - AP_PAD_X * 2.0;
+    let mut cy = y + AP_PAD_Y;
+    let pa = crate::theme::eff_page_alpha();
+    cy += draw_ap_slider_block(
+        p,
+        s,
+        ui,
+        x0,
+        cy,
+        inner,
+        1,
+        "页面背景透明度",
+        &format!("{pa}%"),
+        pa as f32 / 100.0,
+        AP_PAGE_ALPHA_DESC,
+    );
+    ap_div(p, s, cy, w);
+    cy += AP_DIV_H;
+    let ca = crate::theme::eff_card_alpha();
+    draw_ap_slider_block(
+        p,
+        s,
+        ui,
+        x0,
+        cy,
+        inner,
+        2,
+        "卡片透明度",
+        &format!("{ca}%"),
+        ca as f32 / 100.0,
+        AP_CARD_ALPHA_DESC,
+    );
+}
+
+// ---------- 颜色选择器浮层（z-index 300） ----------
+
+fn cp_round_thumb(p: &Painter, s: &DrawingSession, cx: f32, cy: f32) {
+    p.fill_ellipse(s, cx, cy, 8.0, 8.0, rgba(0, 0, 0, 0.30));
+    p.fill_ellipse(s, cx, cy, 6.9, 6.9, WHITE);
+}
+
+/// 绘制输入框（HEX / 透明度数值），返回框内文字起始 x（供光标定位）。
+fn draw_cp_input(
+    p: &Painter,
+    s: &DrawingSession,
+    ui: &Ui,
+    hot: Hot,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    text: &str,
+    focused: bool,
+    align_right: bool,
+) -> f32 {
+    ui.add_hot(hot, x, y, w, h);
+    let border = if focused { pal().accent } else { pal().line(0.12) };
+    p.inset_border(s, x, y, w, h, 7.0, border, if focused { 1.5 } else { 1.0 });
+    let t = Ts::new(11.5, W_NORMAL, 0.0).tab();
+    let th = p.text_height(&t);
+    let ty = y + (h - th) / 2.0;
+    if align_right {
+        p.text_right(s, x + w - 6.0, ty, text, &t, pal().text);
+        x + w - 6.0 - p.text_width(&t, text)
+    } else {
+        let tx = x + 8.0;
+        p.text(s, tx, ty, text, &t, pal().text);
+        tx + p.text_width(&t, text)
+    }
+}
+
+fn draw_color_picker(p: &Painter, s: &DrawingSession, ui: &Ui, cp: &CpState, ph: f32) {
+    let pw = ui.panel_w();
+    let anchors = ui.chip_rects.get();
+    let (ax, ay, aw, ah) = anchors[(cp.role as usize).min(crate::theme::ROLE_COUNT - 1)];
+    let (ax, ay, aw, ah) = if aw <= 0.0 { (pw - 44.0, 120.0, 12.0, 12.0) } else { (ax, ay, aw, ah) };
+    let left = (ax + aw - CP_W).clamp(8.0, (pw - CP_W - 8.0).max(8.0));
+    let mut top = ay + ah + 8.0;
+    if top + CP_H > ph - 8.0 {
+        top = (ay - CP_H - 8.0).max(8.0);
+    }
+    cp.pos.set((left, top));
+    let (x, y) = (left, top);
+
+    // 投影 + 浮层底
+    p.shadow_rrect(
+        s,
+        x,
+        y,
+        CP_W,
+        CP_H,
+        12.0,
+        22.0,
+        10.0,
+        if is_dark() { rgba(0, 0, 0, 0.60) } else { rgba(10, 25, 50, 0.32) },
+    );
+    p.fill_rrect(s, x, y, CP_W, CP_H, 12.0, pal().surface);
+    p.inset_border(s, x, y, CP_W, CP_H, 12.0, pal().line(0.08), 1.0);
+    ui.add_hot(Hot::CpPanel, x, y, CP_W, CP_H);
+
+    let x0 = x + 12.0;
+    let inner = CP_W - 24.0;
+    let col = cp.color();
+    let cf = col.to_colorf();
+    let opaque = ColorF::new(cf.r, cf.g, cf.b, 1.0);
+
+    // 头部：色块 + 角色名 + 「自定义色」
+    let y0 = y + 12.0;
+    p.fill_rrect(s, x0, y0, 18.0, 18.0, 5.0, cf);
+    p.inset_border(s, x0, y0, 18.0, 18.0, 5.0, black(0.14), 1.0);
+    let t_title = Ts::new(12.0, W_SEMI, 0.0);
+    let th = p.text_height(&t_title);
+    let role_name = crate::theme::ROLE_NAMES[(cp.role as usize).min(crate::theme::ROLE_COUNT - 1)];
+    p.text(s, x0 + 26.0, y0 + (18.0 - th) / 2.0, role_name, &t_title, pal().text);
+    let t_small = Ts::new(10.5, W_NORMAL, 0.0);
+    let sh = p.text_height(&t_small);
+    p.text_right(s, x0 + inner, y0 + (18.0 - sh) / 2.0, "自定义色", &t_small, pal().text3);
+
+    // 色相-明度方块（底层纯色相 → 右白渐变 → 上黑渐变）
+    let sv_y = y0 + 18.0 + 8.0;
+    let (sv_w, sv_h) = (inner, 150.0);
+    p.fill_rrect(s, x0, sv_y, sv_w, sv_h, 8.0, opaque);
+    p.fill_rrect_linear(s, x0, sv_y, sv_w, sv_h, 8.0, 90.0, &[(0.0, white(1.0)), (1.0, white(0.0))]);
+    p.fill_rrect_linear(s, x0, sv_y, sv_w, sv_h, 8.0, 0.0, &[(0.0, black(1.0)), (1.0, black(0.0))]);
+    let dot_x = x0 + cp.sat * sv_w;
+    let dot_y = sv_y + (1.0 - cp.val) * sv_h;
+    p.fill_ellipse(s, dot_x, dot_y, 7.0, 7.0, rgba(0, 0, 0, 0.38));
+    p.fill_ellipse(s, dot_x, dot_y, 6.0, 6.0, WHITE);
+    p.fill_ellipse(s, dot_x, dot_y, 4.2, 4.2, opaque);
+
+    // 色相条
+    let hue_y = sv_y + sv_h + 10.0;
+    let hue_h = 12.0;
+    p.fill_rrect_linear(
+        s,
+        x0,
+        hue_y,
+        inner,
+        hue_h,
+        6.0,
+        90.0,
+        &[
+            (0.0, rgba(255, 0, 0, 1.0)),
+            (1.0 / 6.0, rgba(255, 255, 0, 1.0)),
+            (2.0 / 6.0, rgba(0, 255, 0, 1.0)),
+            (0.5, rgba(0, 255, 255, 1.0)),
+            (4.0 / 6.0, rgba(0, 0, 255, 1.0)),
+            (5.0 / 6.0, rgba(255, 0, 255, 1.0)),
+            (1.0, rgba(255, 0, 0, 1.0)),
+        ],
+    );
+    cp_round_thumb(p, s, x0 + (cp.hue / 360.0).clamp(0.0, 1.0) * inner, hue_y + hue_h / 2.0);
+
+    // 透明度条（棋盘格底 + 当前色 alpha 渐变）
+    let alpha_y = hue_y + hue_h + 9.0;
+    let alpha_h = 12.0;
+    p.fill_rrect(s, x0, alpha_y, inner, alpha_h, 6.0, rgba(0xd5, 0xd8, 0xdd, 1.0));
+    s.with_clip(&Rect::from_xywh(x0 + 2.0, alpha_y + 2.0, inner - 4.0, alpha_h - 4.0), || {
+        let mut i = 0;
+        let mut bx = 0.0f32;
+        while bx < inner {
+            let mut by = 0.0f32;
+            while by < alpha_h {
+                if (i + (by / 8.0) as usize) % 2 == 0 {
+                    p.fill_rect(s, x0 + bx + 4.0, alpha_y + by, 8.0, 8.0, white(1.0));
+                }
+                by += 8.0;
+            }
+            bx += 8.0;
+            i += 1;
+        }
+    });
+    p.fill_rrect_linear(
+        s,
+        x0,
+        alpha_y,
+        inner,
+        alpha_h,
+        6.0,
+        90.0,
+        &[
+            (0.0, ColorF::new(cf.r, cf.g, cf.b, 0.0)),
+            (1.0, ColorF::new(cf.r, cf.g, cf.b, 1.0)),
+        ],
+    );
+    cp_round_thumb(p, s, x0 + cp.alpha.clamp(0.0, 1.0) * inner, alpha_y + alpha_h / 2.0);
+
+    // 控件热区 / 几何
+    let sv_rect = (x0, sv_y, sv_w, sv_h);
+    let hue_rect = (x0, hue_y - 4.0, inner, hue_h + 8.0);
+    let alpha_rect = (x0, alpha_y - 4.0, inner, alpha_h + 8.0);
+    cp.tracks.set([sv_rect, hue_rect, alpha_rect]);
+    ui.add_hot(Hot::CpSv, sv_rect.0, sv_rect.1, sv_rect.2, sv_rect.3);
+    ui.add_hot(Hot::CpHue, hue_rect.0, hue_rect.1, hue_rect.2, hue_rect.3);
+    ui.add_hot(Hot::CpAlpha, alpha_rect.0, alpha_rect.1, alpha_rect.2, alpha_rect.3);
+
+    // 底部输入行：HEX + 透明度 %
+    let foot_y = alpha_y + alpha_h + 9.0;
+    let box_h = 30.0;
+    let t_lab = Ts::new(10.5, W_SEMI, 0.0).ls(0.4);
+    let hex_lab_w = p.text_width(&t_lab, "HEX");
+    let t_unit = Ts::new(11.0, W_NORMAL, 0.0);
+    let unit_w = p.text_width(&t_unit, "%");
+    let a_w = 52.0;
+    let gap = 6.0;
+    let hex_w = (inner - hex_lab_w - a_w - unit_w - gap * 3.0).max(40.0);
+    let lh = p.text_height(&t_lab);
+    p.text(s, x0, foot_y + (box_h - lh) / 2.0, "HEX", &t_lab, pal().text3);
+    let hex_x = x0 + hex_lab_w + gap;
+    let hex_focus = cp.focus == 1;
+    let hex_text = if hex_focus {
+        cp.buf.clone()
+    } else {
+        col.to_hex6()
+    };
+    let caret_hex = draw_cp_input(p, s, ui, Hot::CpHex, hex_x, foot_y, hex_w, box_h, &hex_text, hex_focus, false);
+    let a_x = hex_x + hex_w + gap;
+    let a_focus = cp.focus == 2;
+    let a_text = if a_focus {
+        cp.buf.clone()
+    } else {
+        format!("{}", (cp.alpha * 100.0).round() as u32)
+    };
+    let caret_a = draw_cp_input(p, s, ui, Hot::CpAlphaInput, a_x, foot_y, a_w, box_h, &a_text, a_focus, true);
+    let uh = p.text_height(&t_unit);
+    p.text(s, a_x + a_w + gap, foot_y + (box_h - uh) / 2.0, "%", &t_unit, pal().text3);
+    // 输入框光标（按当前焦点落在对应输入框内）
+    if cp.focus != 0 {
+        let caret_h = 15.0;
+        let caret_x = if cp.focus == 2 { caret_a } else { caret_hex };
+        p.fill_rect(s, caret_x + 1.0, foot_y + (box_h - caret_h) / 2.0, 1.3, caret_h, pal().accent_text);
+    }
+
+    // 操作行：跟随主题（左） + 完成（右）
+    let act_y = foot_y + box_h + 10.0;
+    let t_link = Ts::new(11.5, W_NORMAL, 0.0);
+    let link_w = p.text_width(&t_link, "跟随主题");
+    let hot_reset = Hot::CpReset;
+    ui.add_hot(hot_reset, x0 - 4.0, act_y, link_w + 8.0, 26.0);
+    let rl_h = p.text_height(&t_link);
+    p.text(
+        s,
+        x0,
+        act_y + (26.0 - rl_h) / 2.0,
+        "跟随主题",
+        &t_link,
+        mix(pal().accent_text, pal().accent, ui.ham(hot_reset)),
+    );
+    let t_done = Ts::new(11.5, W_SEMI, 0.0);
+    let dw = p.text_width(&t_done, "完成") + 24.0;
+    let dx = x0 + inner - dw;
+    let hot_done = Hot::CpDone;
+    ui.add_hot(hot_done, dx, act_y, dw, 26.0);
+    let dhv = ui.ham(hot_done);
+    p.fill_rrect(s, dx, act_y, dw, 26.0, 7.0, mix(pal().accent, pal().accent_hover, dhv));
+    let dh = p.text_height(&t_done);
+    p.text_center(s, dx + dw / 2.0, act_y + (26.0 - dh) / 2.0, "完成", &t_done, WHITE);
+}
+
+// ---------------------------------------------------------------------------
+// 常规设置：通用（开机自启 / 托盘图标 / 布局）
+// ---------------------------------------------------------------------------
 
 fn draw_general_label(p: &Painter, s: &DrawingSession, y: f32) {
     let t_label = Ts::new(11.5, W_NORMAL, 0.0).ls(0.4);
@@ -860,12 +1585,11 @@ fn draw_general_cards(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, x
         let sy = y0;
         ui.add_hot(Hot::AutoStart, x0, sy, col_w, ch);
         let hv = ui.ham(Hot::AutoStart);
-        p.fill_rrect(s, x0, sy, col_w, ch, 10.0, pal().surface);
+        crate::ui::fill_card(p, s, x0, sy, col_w, ch, 10.0);
         let border = if hv > 0.001 { mix(pal().line(0.06), pal().accent_text, hv * 0.6) } else { pal().line(0.06) };
         p.inset_border(s, x0, sy, col_w, ch, 10.0, border, 1.0);
         p.text(s, x0 + 14.0, sy + 10.5 + off, "开机自动启动", &t_opt_t, pal().text);
         p.text(s, x0 + 14.0, sy + 30.2 + off, "登录 Windows 后自动在托盘运行", &t_desc, pal().text3);
-        // 开关轨道与滑块
         let (tw, th) = (40.0f32, 22.0f32);
         let tx = x0 + col_w - 14.0 - tw;
         let ty = sy + (ch - th) / 2.0;
@@ -881,7 +1605,7 @@ fn draw_general_cards(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, x
         let ty0 = y0 + ch + gap;
         ui.add_hot(Hot::TrayIcon, x0, ty0, col_w, ch);
         let hv = ui.ham(Hot::TrayIcon);
-        p.fill_rrect(s, x0, ty0, col_w, ch, 10.0, pal().surface);
+        crate::ui::fill_card(p, s, x0, ty0, col_w, ch, 10.0);
         let border = if hv > 0.001 { mix(pal().line(0.06), pal().accent_text, hv * 0.6) } else { pal().line(0.06) };
         p.inset_border(s, x0, ty0, col_w, ch, 10.0, border, 1.0);
         p.text(s, x0 + 14.0, ty0 + 10.5 + off, "显示托盘图标", &t_opt_t, pal().text);
@@ -895,42 +1619,35 @@ fn draw_general_cards(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, x
         let kx = if on { tx + tw - 11.0 } else { tx + 11.0 };
         p.fill_ellipse(s, kx, ty + th / 2.0, 8.0, 8.0, WHITE);
     }
+}
 
-    // 外观：跟随系统 / 浅色 / 深色
-    {
-        let ay = y0 + (ch + gap) * 2.0;
-        p.fill_rrect(s, x0, ay, col_w, ch, 10.0, pal().surface);
-        p.inset_border(s, x0, ay, col_w, ch, 10.0, pal().line(0.06), 1.0);
-        p.text(s, x0 + 14.0, ay + 10.5 + off, "外观", &t_opt_t, pal().text);
-        let t_desc_str = match ui.theme {
-            1 => "始终使用浅色外观",
-            2 => "始终使用深色外观",
-            _ => "自动跟随 Windows 深浅色",
-        };
-        p.text(s, x0 + 14.0, ay + 30.2 + off, t_desc_str, &t_desc, pal().text3);
-        draw_seg(p, s, ui, x0 + col_w - 10.0 - seg_total(), ay + (ch - 26.0) / 2.0, ["自动", "浅色", "深色"], ui.theme, |i| Hot::Theme(i));
-    }
-
-    // 布局：自动 / 竖版 / 左右（第二行展示当前说明，自动换行）
-    {
-        let ly = y0 + (ch + gap) * 3.0;
-        let lh = layout_card_h(p, ui, col_w);
-        let lp = layout_pad_top(ui);
-        p.fill_rrect(s, x0, ly, col_w, lh, 10.0, pal().surface);
-        p.inset_border(s, x0, ly, col_w, lh, 10.0, pal().line(0.06), 1.0);
-        p.text(s, x0 + 14.0, ly + lp + (26.0 - p.text_height(&t_opt_t)) / 2.0, "布局", &t_opt_t, pal().text);
-        draw_seg(p, s, ui, x0 + col_w - 10.0 - seg_total(), ly + lp, ["自动", "竖版", "左右"], ui.layout, |i| Hot::Layout(i));
-        let d = layout_desc(ui, ui.layout);
-        let t_ld = Ts::new(11.5, W_NORMAL, 16.1);
-        p.text_wrap(s, x0 + 14.0, ly + lp + 26.0 + 8.0, col_w - 28.0, &d, &t_ld, pal().text3, 16.1);
-    }
+/// 布局卡片：自动 / 竖版 / 左右（第二行展示当前说明，自动换行）。
+/// 竖版排在通用区末尾，横版排在右列天气位置下方。
+fn draw_layout_card(p: &Painter, s: &DrawingSession, ui: &Ui, x0: f32, ly: f32, col_w: f32) {
+    let t_opt_t = Ts::new(13.0, W_SEMI, 0.0);
+    let lh = layout_card_h(p, ui, col_w);
+    let lp = layout_pad_top(ui);
+    crate::ui::fill_card(p, s, x0, ly, col_w, lh, 10.0);
+    p.inset_border(s, x0, ly, col_w, lh, 10.0, pal().line(0.06), 1.0);
+    p.text(
+        s,
+        x0 + 14.0,
+        ly + lp + (26.0 - p.text_height(&t_opt_t)) / 2.0,
+        "布局",
+        &t_opt_t,
+        pal().text,
+    );
+    draw_seg(p, s, ui, x0 + col_w - 10.0 - seg_total(), ly + lp, ["自动", "竖版", "左右"], ui.layout, |i| Hot::Layout(i));
+    let d = layout_desc(ui, ui.layout);
+    let t_ld = Ts::new(11.5, W_NORMAL, 16.1);
+    p.text_wrap(s, x0 + 14.0, ly + lp + 26.0 + 8.0, col_w - 28.0, &d, &t_ld, pal().text3, 16.1);
 }
 
 fn seg_total() -> f32 {
     46.0 * 3.0 + 4.0 * 2.0
 }
 
-/// 三段式选择器（自动 / 浅色 / 深色 与 自动 / 竖版 / 左右 共用）。
+/// 三段式选择器（自动 / 竖版 / 左右）。
 fn draw_seg(
     p: &Painter,
     s: &DrawingSession,
@@ -1006,7 +1723,7 @@ fn fe_reload_row_h(p: &Painter, col_w: f32, sub: &str) -> f32 {
 }
 
 fn draw_card_box(p: &Painter, s: &DrawingSession, y0: f32, col_w: f32, h: f32) {
-    p.fill_rrect(s, 0.0, y0, col_w, h, 10.0, pal().surface);
+    crate::ui::fill_card(p, s, 0.0, y0, col_w, h, 10.0);
     p.inset_border(s, 0.0, y0, col_w, h, 10.0, pal().line(0.06), 1.0);
 }
 
@@ -1393,7 +2110,7 @@ fn draw_feature_pick(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, ki
     let x = ((pw - w) / 2.0).max(8.0);
     let y = ((ph - h) / 2.0).max(88.0);
     p.shadow_rrect(s, x, y, w, h, 12.0, 16.0, 8.0, rgba(0, 0, 0, 0.30));
-    p.fill_rrect(s, x, y, w, h, 12.0, pal().surface);
+    crate::ui::fill_card_modal(p, s, x, y, w, h, 12.0);
     p.inset_border(s, x, y, w, h, 12.0, pal().line(0.10), 1.0);
 
     let t_title = Ts::new(13.0, W_SEMI, 0.0);
@@ -1465,7 +2182,7 @@ fn draw_del_confirm(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui) {
     let x = ((pw - w) / 2.0).max(8.0);
     let y = ((ph - h) / 2.0).max(88.0);
     p.shadow_rrect(s, x, y, w, h, 12.0, 16.0, 8.0, rgba(0, 0, 0, 0.30));
-    p.fill_rrect(s, x, y, w, h, 12.0, pal().surface);
+    crate::ui::fill_card_modal(p, s, x, y, w, h, 12.0);
     p.inset_border(s, x, y, w, h, 12.0, pal().line(0.10), 1.0);
 
     let t_title = Ts::new(13.0, W_SEMI, 0.0);
@@ -1681,7 +2398,7 @@ fn draw_about_left(p: &Painter, s: &DrawingSession, col_w: f32, foot_y: f32) {
 
 fn draw_about_right(p: &Painter, s: &DrawingSession, ui: &Ui, col_w: f32, list_y: f32, repo_y: f32) {
     // 信息列表
-    p.fill_rrect(s, 0.0, list_y, col_w, 178.0, 10.0, pal().surface);
+    crate::ui::fill_card(p, s, 0.0, list_y, col_w, 178.0, 10.0);
     p.inset_border(s, 0.0, list_y, col_w, 178.0, 10.0, pal().line(0.06), 1.0);
     let ver_v = format!("v{}", env!("CARGO_PKG_VERSION"));
     let rows = [
@@ -1781,9 +2498,11 @@ fn draw_repo_card(p: &Painter, s: &DrawingSession, ui: &Ui, y: f32, w: f32) {
     ui.add_hot(Hot::RepoLink, 0.0, y, w, h);
     let hv = ui.ham(Hot::RepoLink);
 
-    let bg = mix(pal().surface, pal().surface_hover, hv);
     let border = mix(pal().line(0.06), pal().accent_text, hv * 0.7);
-    p.fill_rrect(s, 0.0, y, w, h, 10.0, bg);
+    crate::ui::fill_card(p, s, 0.0, y, w, h, 10.0);
+    if hv > 0.001 {
+        p.fill_rrect(s, 0.0, y, w, h, 10.0, pal().hover(0.035 * hv));
+    }
     p.inset_border(s, 0.0, y, w, h, 10.0, border, 1.0);
 
     let t_title = Ts::new(13.0, W_SEMI, 0.0).ls(0.3);

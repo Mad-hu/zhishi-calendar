@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "tag": "v1.3.0",
+  "version": "1.3.0",
+  "created_at": "2026-12-31T07:51:14+00:00",
+  "code_digest": "8806899b3fbfddf11e56f0991e265fa63e30881fc3a26c33467f1c4456e48edf",
+  "digest_file_count": 55,
+  "review": {
+    "status": "passed",
+    "reviewer": "AI Agent (Code Review)",
+    "summary": "v1.3.0 外观系统重做 + 液态玻璃 + AI 控制外观：全量审查 Rust 外观/交互/绘制/配置合并与技能脚本，修复旧 skin 迁移覆盖新 accent_preset、style_colors:null 解析失败、文字缩放字间距测量不一致、颜色选择器透明度光标错位、遗留皮肤文案、发布说明旧截图引用等问题；单测 29+4、离屏冒烟 105 态、真实进程 E2E 20 场景全部通过。",
+    "findings_fixed": [
+      "store.rs/main.rs/zhishi_notes.py：旧 skin 预设名迁移改为仅在 accent_preset 为空时补齐，避免残留旧 skin 覆盖新写入的预设颜色；新增单测 legacy_skin_preset_does_not_override_new_accent_preset",
+      "store.rs load_merge_from：外部写 style_colors:null 视为空对象 {}，避免反序列化失败导致热重载失败；补充单测断言",
+      "gfx.rs Fonts::scaled：字间距 ls 未随文字大小同比缩放，导致手写间距文本宽度测量与绘制推进量不一致；已同步缩放",
+      "ui_settings.rs draw_color_picker：透明度数值输入框（focus=2）聚焦时光标误画在 HEX 输入框；改为按当前焦点选择光标位置",
+      "main.rs/ui.rs/ui_settings.rs：背景图相关用户可见提示与文件对话框标题仍写「皮肤」、部分过时注释（设置页不透明、标题栏皮肤入口）已统一为「背景图 / 外观」",
+      "tools/e2e_test.py：横版场景补外观页双列布局与真实点击（预设色点 / 外观模式）验证；旧字段迁移用例对齐新迁移优先级并新增「新预设不被旧 skin 覆盖」断言；外观自定义场景补充新断言",
+      "tools/release_notes.py / docs/screenshots：发布说明图库仍指向已废弃的 settings-skin.png 与 v1.2.0 专属文案，更新为 v1.3.0 外观页 / 颜色选择器 / 液态玻璃实拍图，删除旧截图文件；修正发布说明错字"
+    ],
+    "reviewed_at": "2026-12-31T07:51:14+00:00"
+  },
+  "e2e": {
+    "status": "passed",
+    "passed": 20,
+    "failed": 0,
+    "skipped": 0,
+    "duration_sec": 89.25,
+    "input_mode": "window_messages",
+    "report_sha256": "5885e71852c35377894ee50954c1088f3ff09e6b693a4573a12084fd84145309",
+    "finished_at": "2026-12-31T15:50:57",
+    "cases": [
+      "cold_start",
+      "show_panel",
+      "open_settings_mouse",
+      "tray_toggle",
+      "features_tab",
+      "enable_events",
+      "ai_add_auto_reload",
+      "no_background_polling",
+      "manual_reload_notes_only",
+      "manual_reload_cfg_only",
+      "signal_channels",
+      "notes_window_typing",
+      "chime_preview_stop_on_disable",
+      "landscape_features",
+      "restart_applies_config",
+      "single_instance_wakeup",
+      "appearance_presets",
+      "glass_toggle",
+      "appearance_customize",
+      "ai_appearance_config"
+    ]
+  }
+}

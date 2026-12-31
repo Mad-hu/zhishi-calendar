@@ -25,9 +25,12 @@ pub struct SavedConfig {
     /// 开机自动启动偏好；None = 尚未设置（按默认开启处理）
     #[serde(default)]
     pub auto_start: Option<bool>,
-    /// 外观："system"（默认，跟随系统）| "light" | "dark"
+    /// 外观模式："system"（默认，自动跟随系统）| "light" | "dark" | "custom"（自定义样式，明暗基准见 custom_base）
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// 自定义外观的明暗基准："system"（默认）| "light" | "dark"（仅 theme = "custom" 时生效）
+    #[serde(default)]
+    pub custom_base: Option<String>,
     /// 布局："auto"（默认，可用高度不足时切左右）| "portrait" | "landscape"
     #[serde(default = "default_layout")]
     pub layout: String,
@@ -43,15 +46,40 @@ pub struct SavedConfig {
     /// 系统托盘图标是否显示（默认 true；隐藏后仍可左键点任务栏时钟弹日历、右键时钟打开设置/退出）
     #[serde(default)]
     pub tray_icon: Option<bool>,
-    /// 皮肤："default"（经典，默认）| "vermilion" | "celadon" | "ink" | "lavender" | "custom"（自定义图片）
+    /// 预设颜色："default" | "vermilion" | "celadon" | "ink" | "lavender" | "amber" | "sakura" | "ocean" | "sandalwood"
+    /// （外观页的整套配色基底：面板渐变 + 强调色；缺省按旧 skin 字段迁移）
+    #[serde(default)]
+    pub accent_preset: Option<String>,
+    /// 自定义背景图：是否为当前背景（"custom"）；旧值可写预设名，加载时迁移到 accent_preset 并归一为 "default"
     #[serde(default = "default_skin")]
     pub skin: String,
-    /// 自定义皮肤图片路径（皮肤为 custom 时生效；上传时复制到数据目录 skins/ 下）
+    /// 当前背景图路径（skin 为 "custom" 时生效；上传时复制到数据目录 skins/ 下）
     #[serde(default)]
     pub skin_file: Option<String>,
-    /// 自定义图片浓度档位（0..4：淡雅/偏淡/适中/清晰/原图感，默认 2）
+    /// 自定义背景图库（最多 6 张，路径均在数据目录 skins/ 下；点缩略图切换，可删除）
+    #[serde(default)]
+    pub skin_images: Vec<String>,
+    /// 背景图浓度档位（0..4：淡雅/偏淡/适中/清晰/原图感，默认 2；兼容旧版与外部脚本）
     #[serde(default)]
     pub skin_level: Option<u8>,
+    /// 背景图浓度百分比（0..100，滑块连续值；存在时优先于 skin_level）
+    #[serde(default)]
+    pub skin_level_pct: Option<u8>,
+    /// 液态玻璃特效开关（默认关闭；开启后卡片与面板呈现磨砂玻璃 + 高光质感，独立于预设颜色生效）
+    #[serde(default)]
+    pub glass: bool,
+    /// 外观→文字：角色自定义颜色（键 h1/h2/body/accent/special/muted，值 "#RRGGBBAA"，缺省跟随主题）
+    #[serde(default)]
+    pub style_colors: std::collections::BTreeMap<String, String>,
+    /// 外观→文字：文字大小百分比（90..=115，默认 100）
+    #[serde(default)]
+    pub style_text_size: Option<u8>,
+    /// 外观→透明度：页面背景透明度百分比（0..=100，默认 100 = 原样）
+    #[serde(default)]
+    pub style_bg_alpha: Option<u8>,
+    /// 外观→透明度：卡片透明度百分比（0..=100，默认 100 = 原样）
+    #[serde(default)]
+    pub style_card_alpha: Option<u8>,
 }
 
 fn default_skin() -> String {
@@ -95,14 +123,23 @@ impl Default for SavedConfig {
             city: None,
             auto_start: None,
             theme: default_theme(),
+            custom_base: None,
             layout: default_layout(),
             events_enabled: false,
             chime: crate::evui::ChimeCfg::default(),
             default_time: None,
             tray_icon: None,
+            accent_preset: None,
             skin: default_skin(),
             skin_file: None,
+            skin_images: Vec::new(),
             skin_level: None,
+            skin_level_pct: None,
+            glass: false,
+            style_colors: std::collections::BTreeMap::new(),
+            style_text_size: None,
+            style_bg_alpha: None,
+            style_card_alpha: None,
         }
     }
 }
@@ -240,6 +277,30 @@ pub fn cache_dir() -> PathBuf {
     base.join("ZhishiCalendar")
 }
 
+/// 配置迁移（兼容旧版本字段）：
+/// - 外观模式旧值 `"auto"` → `"system"`；空值 → `"system"`
+/// - 旧版「主题皮肤」预设名（skin = "vermilion" 等）→ 迁到 accent_preset，skin 归为 `"default"`
+/// - accent_preset 缺省 → `"default"`
+fn migrate(cfg: &mut SavedConfig) {
+    if cfg.theme.is_empty() || cfg.theme == "auto" {
+        cfg.theme = default_theme();
+    }
+    if cfg.skin != "custom" && cfg.skin != "default" {
+        let old = std::mem::take(&mut cfg.skin);
+        // 旧版把预设名写在 skin：仅当配置里还没有 accent_preset 时才据此补上，
+        // 避免旧 skin 残留覆盖新写入的预设颜色
+        if cfg.accent_preset.as_deref().is_none_or(|s| s.is_empty())
+            && crate::theme::SKIN_PRESETS.iter().any(|(k, _)| *k == old)
+        {
+            cfg.accent_preset = Some(old);
+        }
+        cfg.skin = "default".into();
+    }
+    if cfg.accent_preset.as_deref().is_none_or(|s| s.is_empty()) {
+        cfg.accent_preset = Some("default".into());
+    }
+}
+
 /// 严格读取并解析配置（容忍 UTF-8 BOM）；文件缺失或 JSON 不合法时返回错误。
 pub fn load_strict() -> Result<SavedConfig, String> {
     let raw = std::fs::read(config_path()).map_err(|e| e.to_string())?;
@@ -247,6 +308,7 @@ pub fn load_strict() -> Result<SavedConfig, String> {
     let mut cfg = serde_json::from_slice::<SavedConfig>(raw).map_err(|e| e.to_string())?;
     // 兼容旧配置（仅有 chime.file 时迁移进 chime.files）并校正取值范围
     cfg.chime.normalize();
+    migrate(&mut cfg);
     Ok(cfg)
 }
 
@@ -290,9 +352,18 @@ pub fn load_merge_from(path: &Path, base: &SavedConfig) -> Result<SavedConfig, S
         return Err("config.json 根节点必须是 JSON 对象".into());
     }
     let mut merged = serde_json::to_value(base).map_err(|e| e.to_string())?;
+    // style_colors 是「可按角色删键」的字典（删键 = 该角色回到跟随主题）：
+    // 外部文件里只要出现该字段就整表覆盖，避免深合并把已删除的角色覆盖项又留下来。
+    let ext_style_colors = v.get("style_colors").cloned();
     merge_value(&mut merged, v);
+    if let (Some(cols), Some(obj)) = (ext_style_colors, merged.as_object_mut()) {
+        // 外部写 null 视为空对象（全部回到跟随主题），避免反序列化失败导致重载失败
+        let cols = if cols.is_null() { serde_json::json!({}) } else { cols };
+        obj.insert("style_colors".to_string(), cols);
+    }
     let mut cfg: SavedConfig = serde_json::from_value(merged).map_err(|e| e.to_string())?;
     cfg.chime.normalize();
+    migrate(&mut cfg);
     Ok(cfg)
 }
 
@@ -444,6 +515,49 @@ mod tests {
         let merged2 = load_merge_from(&p2, &merged).unwrap();
         assert_eq!(merged2.tray_icon, Some(false));
         assert_eq!(merged2.theme, "dark");
+    }
+
+    #[test]
+    fn style_colors_replaced_wholesale_on_merge() {
+        let root = tmp("style_colors_merge");
+        let p = root.join("config.json");
+        let mut base = SavedConfig::default();
+        base.style_colors.insert("h2".into(), "#5C627066".into());
+        base.style_colors.insert("accent".into(), "#112233FF".into());
+        // 外部只写了 body：整表覆盖，旧的 h2/accent 覆盖随之清除
+        std::fs::write(&p, r##"{"style_colors":{"body":"#445566"}}"##).unwrap();
+        let merged = load_merge_from(&p, &base).unwrap();
+        assert_eq!(merged.style_colors.len(), 1);
+        assert_eq!(merged.style_colors.get("body").map(String::as_str), Some("#445566"));
+        // 空对象 = 全部回到跟随主题
+        std::fs::write(&p, r##"{"style_colors":{}}"##).unwrap();
+        let merged2 = load_merge_from(&p, &merged).unwrap();
+        assert!(merged2.style_colors.is_empty());
+        // 外部没写该字段时沿用现有值
+        std::fs::write(&p, r##"{"theme":"dark"}"##).unwrap();
+        let merged3 = load_merge_from(&p, &base).unwrap();
+        assert_eq!(merged3.style_colors.len(), 2);
+        assert_eq!(merged3.theme, "dark");
+        // 外部写 null 视为清空（不报错、全部回到跟随主题）
+        std::fs::write(&p, r##"{"style_colors":null}"##).unwrap();
+        let merged4 = load_merge_from(&p, &merged).unwrap();
+        assert!(merged4.style_colors.is_empty());
+    }
+
+    #[test]
+    fn legacy_skin_preset_does_not_override_new_accent_preset() {
+        let root = tmp("legacy_skin_precedence");
+        let p = root.join("config.json");
+        // 新配置里已有 accent_preset 时，残留的旧 skin 预设名不得覆盖它
+        std::fs::write(&p, r##"{"skin":"vermilion","accent_preset":"ocean"}"##).unwrap();
+        let cfg = load_merge_from(&p, &SavedConfig::default()).unwrap();
+        assert_eq!(cfg.skin, "default");
+        assert_eq!(cfg.accent_preset.as_deref(), Some("ocean"));
+        // 没有 accent_preset 的旧配置才由旧 skin 迁移得到预设颜色
+        std::fs::write(&p, r##"{"skin":"celadon"}"##).unwrap();
+        let cfg2 = load_merge_from(&p, &SavedConfig::default()).unwrap();
+        assert_eq!(cfg2.skin, "default");
+        assert_eq!(cfg2.accent_preset.as_deref(), Some("celadon"));
     }
 
     #[test]

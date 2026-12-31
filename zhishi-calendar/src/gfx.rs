@@ -109,6 +109,20 @@ impl Fonts {
         h
     }
 
+    /// 按「样式 → 文字大小」全局缩放系数生成实际排版样式（字号与行高同比例缩放）。
+    fn scaled(ts: &Ts) -> Ts {
+        let k = crate::theme::eff_text_size() as f32 / 100.0;
+        if (k - 1.0).abs() < 0.001 {
+            return *ts;
+        }
+        Ts {
+            size: ts.size * k,
+            lh: if ts.lh > 0.0 { ts.lh * k } else { 0.0 },
+            ls: ts.ls * k,
+            ..*ts
+        }
+    }
+
     fn key(ts: &Ts, trim: bool, wrap: bool) -> FmtKey {
         FmtKey {
             fam: ts.fam,
@@ -154,16 +168,23 @@ impl Fonts {
 
     /// 构建文本布局（不缓存，`max_w = None` 表示不限宽）。
     pub fn layout(&self, ts: &Ts, text: &str, max_w: Option<f32>, trim: bool) -> TextLayout {
-        self.make_layout(ts, text, max_w, trim, false)
+        let ts = Self::scaled(ts);
+        self.make_layout(&ts, text, max_w, trim, false)
     }
 
     /// 自动换行布局（用于段落说明文字）。
     pub fn layout_wrap(&self, ts: &Ts, text: &str, max_w: f32) -> TextLayout {
-        self.make_layout(ts, text, Some(max_w), false, true)
+        let ts = Self::scaled(ts);
+        self.make_layout(&ts, text, Some(max_w), false, true)
     }
 
     /// 取缓存的单行布局（仅无截断、不限宽）。
     fn cached_layout(&self, ts: &Ts, text: &str) -> Rc<TextLayout> {
+        let ts = Self::scaled(ts);
+        self.cached_layout_raw(&ts, text)
+    }
+
+    fn cached_layout_raw(&self, ts: &Ts, text: &str) -> Rc<TextLayout> {
         let key = (Self::key(ts, false, false), text.to_owned());
         if let Some(l) = self.layouts.borrow().get(&key) {
             return l.clone();
@@ -174,6 +195,11 @@ impl Fonts {
     }
 
     fn cached_char(&self, ts: &Ts, ch: char) -> Rc<TextLayout> {
+        let ts = Self::scaled(ts);
+        self.cached_char_raw(&ts, ch)
+    }
+
+    fn cached_char_raw(&self, ts: &Ts, ch: char) -> Rc<TextLayout> {
         let key = (Self::key(ts, false, false), ch);
         if let Some(l) = self.chars.borrow().get(&key) {
             return l.clone();
@@ -192,23 +218,29 @@ impl Fonts {
 
     /// 带字间距的文本宽度：每个字符推进 (字符宽 + ls)，与 CSS 一致（含末尾 spacing）。
     pub fn spaced_width(&self, ts: &Ts, text: &str) -> f32 {
+        let ts = Self::scaled(ts);
+        self.spaced_width_raw(&ts, text)
+    }
+
+    fn spaced_width_raw(&self, ts: &Ts, text: &str) -> f32 {
         let mut w = 0.0;
         for ch in text.chars() {
-            w += self.cached_char(ts, ch).metrics().width_including_trailing_whitespace + ts.ls;
+            w += self.cached_char_raw(ts, ch).metrics().width_including_trailing_whitespace + ts.ls;
         }
         w
     }
 
     /// 测量单行文本的（宽度, 行高）。
     pub fn measure(&self, ts: &Ts, text: &str) -> (f32, f32) {
+        let ts = Self::scaled(ts);
         if text.is_empty() {
             return (0.0, if ts.lh > 0.0 { ts.lh } else { self.default_height(ts.fam, ts.size, ts.weight) });
         }
-        if self.manual_spacing(ts) {
-            let h = self.cached_char(ts, '\u{56fd}').metrics().height;
-            return (self.spaced_width(ts, text), h);
+        if self.manual_spacing(&ts) {
+            let h = self.cached_char_raw(&ts, '\u{56fd}').metrics().height;
+            return (self.spaced_width_raw(&ts, text), h);
         }
-        let l = self.cached_layout(ts, text);
+        let l = self.cached_layout_raw(&ts, text);
         let m = l.metrics();
         (m.width, m.height)
     }
@@ -298,11 +330,12 @@ impl<'a> Painter<'a> {
             return 0.0;
         };
         if ts.ls != 0.0 {
+            let k = crate::theme::eff_text_size() as f32 / 100.0;
             let mut cx = x;
             for ch in text.chars() {
                 let l = self.fonts.cached_char(ts, ch);
                 s.draw_text_layout(Vector2::new(cx, y), &l, &b);
-                cx += l.metrics().width_including_trailing_whitespace + ts.ls;
+                cx += l.metrics().width_including_trailing_whitespace + ts.ls * k;
             }
             cx - x
         } else {
@@ -358,8 +391,9 @@ impl<'a> Painter<'a> {
         let mut xs = Vec::with_capacity(text.chars().count() + 1);
         let mut x = 0.0f32;
         xs.push(0.0);
+        let k = crate::theme::eff_text_size() as f32 / 100.0;
         for ch in text.chars() {
-            x += self.fonts.cached_char(ts, ch).metrics().width_including_trailing_whitespace + ts.ls;
+            x += self.fonts.cached_char(ts, ch).metrics().width_including_trailing_whitespace + ts.ls * k;
             xs.push(x);
         }
         xs

@@ -1,6 +1,6 @@
 ---
 name: zhishi-calendar
-description: 读取和修改「知时日历」（ZhishiCalendar，Windows 任务栏日历）的记事数据 notes.json 与设置 config.json。当用户提到知时日历、日历记事、待办/提醒/纪念日/备忘、农历生日、周期重复事项、整点报时、日历外观/布局/天气城市设置，或要求“帮我在日历里加个提醒/看看我有哪些待办”时使用。
+description: 读取和修改「知时日历」（ZhishiCalendar，Windows 任务栏日历）的记事数据 notes.json 与设置 config.json。当用户提到知时日历、日历记事、待办/提醒/纪念日/备忘、农历生日、周期重复事项、整点报时、日历外观与个性化（外观模式/预设配色/文字颜色与字号/页面与卡片透明度/液态玻璃/自定义背景图）、布局/天气城市设置，或要求“帮我在日历里加个提醒/看看我有哪些待办”时使用。
 ---
 
 # 知时日历 · 数据读写技能
@@ -140,9 +140,18 @@ python scripts/zhishi_notes.py --data-dir "D:\ZhishiCalendar\data" path
   },
   "default_time": "09:00",
   "tray_icon": true,
+  "custom_base": null,
   "skin": "default",
   "skin_file": null,
-  "skin_level": 2
+  "skin_images": [],
+  "skin_level": 2,
+  "skin_level_pct": 50,
+  "accent_preset": "default",
+  "style_colors": {},
+  "style_text_size": 100,
+  "style_bg_alpha": 100,
+  "style_card_alpha": 100,
+  "glass": false
 }
 ```
 
@@ -152,11 +161,20 @@ python scripts/zhishi_notes.py --data-dir "D:\ZhishiCalendar\data" path
 | `city` | `null` 或 `{"name":"北京","lat":39.9042,"lon":116.4074,"geo":false}` | `mode:"city"` 时使用的城市，`geo` 可省略 |
 | `auto_start` | `true` / `false` / `null` | 开机自启（`null` = 未设置，按开启处理） |
 | `tray_icon` | `true` / `false` / `null` | 是否显示系统托盘图标（默认 `true`；隐藏后仍可用任务栏时钟左键/右键菜单，或再次双击桌面快捷方式弹出日历） |
-| `theme` | `"system"` 跟随系统 / `"light"` 浅色 / `"dark"` 深色 | 外观 |
+| `theme` | `"system"` 自动（跟随系统深浅）/ `"light"` 浅色 / `"dark"` 深色 / `"custom"` 自定义样式 | 外观模式（`custom` 时明暗基准取 `custom_base`；旧写法 `"auto"` 加载时自动归一为 `"system"`） |
+| `custom_base` | `"system"` / `"light"` / `"dark"` 或 `null` | 自定义样式模式下沿用的明暗基准（`null` 按 `"system"`；界面进入自定义时自动写入当前明暗） |
 | `layout` | `"auto"` / `"portrait"` 竖版 / `"landscape"` 左右 | 面板布局；`auto` = 屏幕高度不足时自动左右 |
-| `skin` | `"default"` 经典 / `"vermilion"` 朱砂红 / `"celadon"` 青瓷 / `"ink"` 墨蓝 / `"lavender"` 暮紫 / `"custom"` 自定义图片 | 面板皮肤（与 `theme` 深浅外观叠加；切换后保存配置并发重载信号即可立即生效） |
-| `skin_file` | 图片绝对路径或 `null` | `skin:"custom"` 时使用的背景图（界面「设置 → 皮肤 → 上传图片」会自动复制图片到 `skins/` 目录并写入此字段） |
-| `skin_level` | `0..4` 整数或 `null` | 自定义图片背景浓度（`0` 最淡雅底衬最厚 → `4` 图片最清晰鲜艳；默认 `2` 适中） |
+| `skin` | `"default"` 默认 / `"custom"` 启用自定义背景图 | 是否启用自定义背景图（`custom` = 用 `skin_file` 的图片作底；9 套预设配色已改由 `accent_preset` 控制，旧配置把预设名写进 `skin` 的会在加载/重载时自动迁移到 `accent_preset` 并置回 `default`） |
+| `skin_file` | 图片绝对路径或 `null` | `skin:"custom"` 时使用的背景图（界面「设置 → 外观 → 自定义背景图」会自动复制图片到 `skins/` 目录并写入此字段） |
+| `accent_preset` | `"default"` 经典 / `"vermilion"` 朱砂红 / `"celadon"` 青瓷 / `"ink"` 墨蓝 / `"lavender"` 暮紫 / `"amber"` 琥珀 / `"sakura"` 樱粉 / `"ocean"` 碧涛 / `"sandalwood"` 檀木 | 9 套预设颜色（独立于外观模式，浅/深外观各有对应明暗方案；界面为「设置 → 外观 → 预设颜色」9 个色点） |
+| `skin_images` | 图片绝对路径数组（最多 6 张） | 自定义背景图图库：界面「设置 → 外观 → 自定义背景图」每添加一张图片自动复制到 `skins/` 并加入此数组，点击缩略图切换背景、右上角 × 从图库删除；最多 6 张，超出会被忽略 |
+| `skin_level` | `0..4` 整数或 `null` | 自定义图片背景浓度旧档位（兼容保留：`0` 最淡雅 → `4` 最清晰鲜艳；新写入优先用 `skin_level_pct`） |
+| `skin_level_pct` | `0..100` 整数或 `null` | 自定义图片背景浓度百分比（`0` 最淡雅底衬最厚 → `100` 图片最清晰鲜艳；界面为可拖拽滑块，默认 `50`；开启液态玻璃后同时控制磨砂模糊强度：`0` 全磨砂毛玻璃 → `100` 原图清晰玻璃） |
+| `glass` | `true` / `false` | 材质·液态玻璃特效（默认 `false`）：主面板（整窗水面光泽 + 时间天气 / 日历 / 黄历卡片）、设置页、记事窗口与提醒弹窗、天气悬停卡与详情弹窗全部切换为磨砂玻璃 + 镜面高光质感，独立于外观模式与背景图，可搭配任意预设颜色或自定义图片（搭配自定义图片时，由 `skin_level_pct` 控制磨砂模糊强度：0 全磨砂 → 100 原图清晰玻璃） |
+| `style_colors` | 对象：键 `h1` 一级标题 / `h2` 二级标题 / `body` 正文 / `accent` 强调文字 / `special` 特殊标记 / `muted` 弱化文字，值 `"#RRGGBB"` 或 `"#RRGGBBAA"`（删键或留空对象 = 跟随主题） | 自定义文字角色颜色；写入后外观模式自动进入 `custom`（`custom_base` 沿用当前明暗），删掉覆盖项回到 `accent_preset` 预设色；旧的 `style_text_tone` 已移除，加载时忽略 |
+| `style_text_size` | `90..115` 整数或 `null` | 外观·文字大小百分比（默认 `100`；界面为拖拽滑块；仅自定义外观模式生效，切回标准模式后保留但不生效） |
+| `style_bg_alpha` | `0..100` 整数或 `null` | 外观·页面背景透明度百分比（默认 `100` = 原样，越低主界面与设置页底板越透出桌面；仅自定义外观模式生效） |
+| `style_card_alpha` | `0..100` 整数或 `null` | 外观·卡片透明度百分比（每一张卡片 / 模块的底色，默认 `100` = 原样，越低越透；可与液态玻璃、背景图叠加；仅自定义外观模式生效） |
 | `events_enabled` | `true` / `false` | 是否启用「记事」插件（关闭时不加载插件 DLL；发信号、重载配置或重启后热切换） |
 | `chime` | 见下 | 整点报时与提醒音色（宿主独立维护，插件关闭也生效） |
 | `default_time` | `"HH:MM"` 或 `null` | 新建未填具体时间的事项默认提醒时刻；`null` 按 `"09:00"`（设置界面不单独展示） |
@@ -235,3 +253,29 @@ python scripts/zhishi_notes.py notify                        # 手动改完 JSON
 
 **关闭记事插件**：`config.json` 里把 `"events_enabled"` 改为 `false`（或让用户在 设置 → 功能 里关；用 `config set events_enabled=false` 会自动通知立即卸载）。
 **切换深色外观 / 指定城市**：改 `theme` / `mode` + `city`（用 `config set` 改会自动通知生效；直接改 JSON 文件记得再执行一次 `zhishi_notes.py notify` 或 `zhishi-calendar.exe --reload`）。
+
+## 7. 用 AI 调整外观（配色 / 文字 / 透明度 / 玻璃 / 背景图）
+
+外观相关的字段都能用 `zhishi_notes.py config set` 直接改，写完自动通知日历立即生效（无需重启）：
+
+| 想做的事 | 命令示例 |
+| --- | --- |
+| 切换外观模式 | `config set theme=dark`（`system` 跟随系统 / `light` 浅色 / `dark` 深色 / `custom` 自定义） |
+| 换一套预设配色（9 套） | `config set accent_preset=ocean`（`default` 经典 / `vermilion` 朱砂红 / `celadon` 青瓷 / `ink` 墨蓝 / `lavender` 暮紫 / `amber` 琥珀 / `sakura` 樱粉 / `ocean` 碧涛 / `sandalwood` 檀木） |
+| 改文字角色颜色 | `config set 'style_colors={"accent":"#FF8800","h2":"#3366FFCC"}'`（角色 `h1`/`h2`/`body`/`accent`/`special`/`muted`，值 `#RRGGBB` 或 `#RRGGBBAA`） |
+| 只改其中一两个角色色 | 先 `config show` 取现有 `style_colors`，改完**整表**写回 |
+| 文字大小 | `config set style_text_size=110`（`90..115`，默认 `100`） |
+| 页面背景透明度 | `config set style_bg_alpha=70`（`0..100`，`100` = 原样，越低越透出桌面） |
+| 卡片透明度 | `config set style_card_alpha=75`（`0..100`，每张卡片的底色透明度） |
+| 开启 / 关闭液态玻璃 | `config set glass=true` |
+| 换自定义背景图 | `config set skin=custom skin_file="D:\Pictures\bg.png"`（绝对路径且文件存在；`skin_level_pct=80` 调浓度 `0..100`） |
+| 图库加图 / 换图 | `config set skin_images='["D:\Pictures\a.png","D:\Pictures\b.png"]' skin=custom skin_file="D:\Pictures\b.png"`（最多 6 张） |
+| 切回标准外观 | `config set theme=light`（自定义项保留但不生效） |
+
+要点：
+
+- **只写 `style_colors` / `style_text_size` / `style_bg_alpha` / `style_card_alpha` 时自动进入 `custom` 外观模式**：沿用当前主题的明暗基准（`light`/`dark`/`system`）并写回 `theme` 与 `custom_base`；同一条命令里显式写了 `theme` 则以 `theme` 为准（例如 `config set theme=light` 退出自定义）。
+- `style_colors` 是**整表覆盖**：写入时请带上所有想保留的键；写 `{}`（或删掉某个键）= 对应角色回到 `accent_preset` 预设色。
+- 背景图可指向任意存在的绝对路径；界面里上传的图片会被复制到 `data\skins\` 再写入。`glass=true` 可独立生效，搭配 `skin=custom` + `skin_level_pct` 效果最佳。
+- 例：一键「极光暗色玻璃」：
+  `python scripts/zhishi_notes.py config set theme=dark glass=true accent_preset=ocean skin=custom skin_file="D:\Pictures\aurora.jpg" skin_level_pct=80`

@@ -20,6 +20,13 @@ REPO = "Mad-hu/zhishi-calendar"
 
 # 各版本重点速览（按版本号配置；新加版本时补充一段即可，未配置的版本自动取 CHANGELOG 小节正文）
 HIGHLIGHTS: dict[str, list[str]] = {
+    "1.3.0": [
+        "**「设置 → 外观」五合一改版**：外观模式（自动 / 浅色 / 深色 / 自定义）+ **9 套预设颜色**色点、**6 类文字角色色块**（一级标题 / 二级标题 / 正文 / 强调文字 / 特殊标记 / 弱化文字）与自由**颜色选择器**（明度-饱和度方块、色相条、透明度条、HEX / 透明度输入、跟随主题）、**文字大小**（90%～115%）、**自定义背景图图库**（最多 6 张，可切换 / 删除）与**浓度滑块**、**页面 / 卡片透明度**滑块，全部集中在一页；标准模式下改动任意自定义项自动进入「自定义」，切回标准模式自定义保留不生效。",
+        "**液态玻璃特效，效果非常惊艳**：一键开启全局磨砂玻璃 + 镜面高光（主面板整窗水面光泽、各卡片、设置页与颜色选择器、记事窗口与提醒弹窗、天气卡片与详情弹窗），卡片高光跟随鼠标；搭配自定义背景图时，浓度滑块让画面在全磨砂毛玻璃（0%）与原图清晰玻璃（100%）之间平滑过渡，极光山湖透出来像水滴浮在水面上。",
+        "**自定义背景图下的可读性补偿**：开启自定义背景后，次级 / 弱化文字与非本月日期自动向高对比端调整（暗色提亮、浅色压暗），在明亮图片区域也清晰可读；同时修复上传换图报「文件被占用」的问题，每次上传生成独立新文件并延迟清理旧副本。",
+        "**AI 工具完整控制外观**：`zhishi_notes.py config set` 支持 `accent_preset`、`style_colors`、`custom_base`、`style_text_size`、`style_bg_alpha`、`style_card_alpha`、`skin`、`skin_images`、`skin_level_pct`、`glass` 等；只写文字色 / 字号 / 透明度会自动进入 `custom` 模式并沿用当前明暗基准，写完自动通知日历立即生效；`SKILL.md` 新增「用 AI 调整外观」命令表与示例。",
+        "**配置自动迁移 + 质量加固**：旧 `skin` 预设名自动迁移到 `accent_preset` 且不覆盖已设置的新预设，旧 `theme:\"auto\"` 归一为 `system`，`style_colors` 外部整表覆盖 / `null` 清空；修复颜色选择器透明度输入光标错位、文字缩放时字间距测量不一致等问题；单测 29+4、离屏冒烟 105 态、真实进程 E2E 20 场景全部通过。",
+    ],
     "1.2.0": [
         "**全新品牌 Logo「知中藏时」**：朱砂红渐变方底 + 米色记事纸卡，左侧「矢」旁、右侧「口」内嵌「时」字，一眼点题「知时 · 日历记事」；托盘、exe、安装包与「设置 → 关于」统一为同一套矢量标识。",
         "**真·透明圆角窗口，Win10 / Win11 一致**：主面板、记事窗口与到点提醒统一改用 DirectComposition 逐像素透明圆角（10px 半径），圆角外像素 alpha=0 真透明，不再出现圆角描边四角露尖，叠加 1px 圆角细描边，浅色壁纸上边界清晰分明。",
@@ -66,11 +73,15 @@ def build(tag: str) -> str:
         highlights_md = "\n".join(l for l in body.splitlines() if l.startswith("- "))[:1200] or "详见下方完整变更明细。"
 
     gallery_md = f"""
-**皮肤与主题（v1.2.0 新增）**
+**外观与液态玻璃（v1.3.0 焕新）**
 
-| 设置 → 皮肤（5 套预设 + 自定义图片） | 浅色主面板（调色盘快捷换肤） | 深色主面板 |
+| 设置 → 外观（模式 · 预设颜色 · 文字 · 背景图 · 材质 · 透明度） | 文字颜色选择器 | 液态玻璃 + 自定义背景（竖版） |
 | :---: | :---: | :---: |
-| <img src="{raw_base}/settings-skin.png" width="235"> | <img src="{raw_base}/main.png" width="235"> | <img src="{raw_base}/main-dark.png" width="235"> |
+| <img src="{raw_base}/settings-appearance.png" width="235"> | <img src="{raw_base}/color-picker.png" width="235"> | <img src="{raw_base}/main-glass.jpg" width="235"> |
+
+| 液态玻璃 + 外观页 | 液态玻璃 + 自定义背景（横版） | 浅色 / 深色主面板 |
+| :---: | :---: | :---: |
+| <img src="{raw_base}/appearance-glass.jpg" width="235"> | <img src="{raw_base}/landscape-glass.jpg" width="235"> | <img src="{raw_base}/main.png" width="115"> <img src="{raw_base}/main-dark.png" width="115"> |
 
 **记事与提醒**
 

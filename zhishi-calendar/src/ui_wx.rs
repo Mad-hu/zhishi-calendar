@@ -41,17 +41,38 @@ pub fn draw_wx_card(p: &Painter, s: &DrawingSession, x: f32, y: f32, w: &WxData,
     if shadow {
         p.shadow_rrect(s, x, y, cw, h, 13.0, 25.0, 13.0, rgba(8, 45, 95, 0.45));
     }
-    p.fill_rrect_linear(
-        s,
-        x,
-        y,
-        cw,
-        h,
-        13.0,
-        168.0,
-        &[(0.0, WXC_A), (0.55, WXC_B), (1.0, WXC_C)],
-    );
-    p.inset_border(s, x, y, cw, h, 13.0, white(0.16), 1.0);
+    if crate::ui::glass_enabled() {
+        // 全局液态玻璃：玻璃底 + 半透明蓝调 + 水滴高光与亮边，透出下方背景
+        let tint = |gx: f32, gy: f32| {
+            p.fill_rrect_linear(
+                s,
+                gx,
+                gy,
+                cw,
+                h,
+                13.0,
+                168.0,
+                &[
+                    (0.0, rgba(0x43, 0xa6, 0xf4, 0.72)),
+                    (0.55, rgba(0x24, 0x84, 0xe2, 0.68)),
+                    (1.0, rgba(0x13, 0x67, 0xc9, 0.66)),
+                ],
+            );
+        };
+        crate::ui::fill_card_tinted(p, s, x, y, cw, h, 13.0, Some(&tint));
+    } else {
+        p.fill_rrect_linear(
+            s,
+            x,
+            y,
+            cw,
+            h,
+            13.0,
+            168.0,
+            &[(0.0, WXC_A), (0.55, WXC_B), (1.0, WXC_C)],
+        );
+        p.inset_border(s, x, y, cw, h, 13.0, white(0.16), 1.0);
+    }
     if land {
         draw_wx_card_land_body(p, s, x, y, w);
     } else {
@@ -196,8 +217,28 @@ pub fn draw_wx_card_msg(p: &Painter, s: &DrawingSession, x: f32, y: f32, w: f32,
     if shadow {
         p.shadow_rrect(s, x, y, w, h, 13.0, 25.0, 13.0, rgba(8, 45, 95, 0.45));
     }
-    p.fill_rrect_linear(s, x, y, w, h, 13.0, 168.0, &[(0.0, WXC_A), (0.55, WXC_B), (1.0, WXC_C)]);
-    p.inset_border(s, x, y, w, h, 13.0, white(0.16), 1.0);
+    if crate::ui::glass_enabled() {
+        let tint = |gx: f32, gy: f32| {
+            p.fill_rrect_linear(
+                s,
+                gx,
+                gy,
+                w,
+                h,
+                13.0,
+                168.0,
+                &[
+                    (0.0, rgba(0x43, 0xa6, 0xf4, 0.72)),
+                    (0.55, rgba(0x24, 0x84, 0xe2, 0.68)),
+                    (1.0, rgba(0x13, 0x67, 0xc9, 0.66)),
+                ],
+            );
+        };
+        crate::ui::fill_card_tinted(p, s, x, y, w, h, 13.0, Some(&tint));
+    } else {
+        p.fill_rrect_linear(s, x, y, w, h, 13.0, 168.0, &[(0.0, WXC_A), (0.55, WXC_B), (1.0, WXC_C)]);
+        p.inset_border(s, x, y, w, h, 13.0, white(0.16), 1.0);
+    }
     if loading {
         p.text(s, x + 13.0, y + 21.0, &body, &t_load, white(0.85));
     } else {
@@ -302,8 +343,16 @@ pub fn draw_wx_window(
     if shadow {
         p.shadow_rrect(s, x, y, width, height, 16.0, 46.0, 20.0, black(0.6));
     }
-    p.fill_rrect(s, x, y, width, height, 16.0, WXW_BG);
-    p.inset_border(s, x, y, width, height, 16.0, white(0.08), 1.0);
+    if crate::ui::glass_enabled() {
+        // 全局液态玻璃：玻璃底 + 深色藏青半透明色调，弹窗像一块浮在磨砂水面上的深色玻璃
+        let tint = |gx: f32, gy: f32| {
+            p.fill_rrect(s, gx, gy, width, height, 16.0, rgba(14, 28, 42, 0.80));
+        };
+        crate::ui::fill_card_tinted(p, s, x, y, width, height, 16.0, Some(&tint));
+    } else {
+        p.fill_rrect(s, x, y, width, height, 16.0, WXW_BG);
+        p.inset_border(s, x, y, width, height, 16.0, white(0.08), 1.0);
+    }
 
     // ---------- hero 背景（多层渐变，自下而上） ----------
     p.fill_round_top_linear(
@@ -512,8 +561,16 @@ fn draw_wx_window_land(
     if shadow {
         p.shadow_rrect(s, x, y, width, height, 16.0, 46.0, 20.0, black(0.6));
     }
-    p.fill_rrect(s, x, y, width, height, 16.0, WXW_BG);
-    p.inset_border(s, x, y, width, height, 16.0, white(0.08), 1.0);
+    if crate::ui::glass_enabled() {
+        // 全局液态玻璃：玻璃底 + 深色藏青半透明色调，弹窗像一块浮在磨砂水面上的深色玻璃
+        let tint = |gx: f32, gy: f32| {
+            p.fill_rrect(s, gx, gy, width, height, 16.0, rgba(14, 28, 42, 0.80));
+        };
+        crate::ui::fill_card_tinted(p, s, x, y, width, height, 16.0, Some(&tint));
+    } else {
+        p.fill_rrect(s, x, y, width, height, 16.0, WXW_BG);
+        p.inset_border(s, x, y, width, height, 16.0, white(0.08), 1.0);
+    }
 
     // 左侧天空实况背景：裁剪到左栏矩形内绘制大圆角渐变，得到「左圆角、右直角」
     let clip = windows_canvas::Rect::from_xywh(x, y, WXW_HERO_W_LAND, height);

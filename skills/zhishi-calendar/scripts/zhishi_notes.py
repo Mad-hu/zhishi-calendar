@@ -149,6 +149,7 @@ def default_config() -> dict:
         "auto_start": None,
         "tray_icon": None,
         "theme": "system",
+        "custom_base": None,
         "layout": "auto",
         "events_enabled": False,
         "chime": {
@@ -161,9 +162,17 @@ def default_config() -> dict:
             "files": [],
         },
         "default_time": None,
+        "accent_preset": "default",
         "skin": "default",
         "skin_file": None,
+        "skin_images": [],
         "skin_level": 2,
+        "skin_level_pct": 50,
+        "glass": False,
+        "style_colors": {},
+        "style_text_size": 100,
+        "style_bg_alpha": 100,
+        "style_card_alpha": 100,
     }
 
 
@@ -322,17 +331,58 @@ def validate_config(data: dict) -> list[str]:
         errs.append("auto_start 必须是 true / false / null")
     if data.get("tray_icon") is not None and not isinstance(data.get("tray_icon"), bool):
         errs.append("tray_icon 必须是 true / false / null")
-    if data.get("theme", "system") not in ("system", "light", "dark"):
-        errs.append("theme 必须是 system / light / dark")
+    if data.get("theme", "system") not in ("system", "auto", "light", "dark", "custom"):
+        errs.append("theme 必须是 system / light / dark / custom（旧值 auto 等同 system）")
+    cb = data.get("custom_base")
+    if cb is not None and cb not in ("system", "light", "dark"):
+        errs.append("custom_base 必须是 system / light / dark 或 null（自定义样式的明暗基准）")
+    ap = data.get("accent_preset")
+    if ap is not None and ap not in (
+        "default", "vermilion", "celadon", "ink", "lavender", "amber", "sakura", "ocean", "sandalwood"
+    ):
+        errs.append("accent_preset 必须是 default / vermilion / celadon / ink / lavender / amber / sakura / ocean / sandalwood")
     if data.get("layout", "auto") not in ("auto", "portrait", "landscape"):
         errs.append("layout 必须是 auto / portrait / landscape")
-    if data.get("skin", "default") not in ("default", "vermilion", "celadon", "ink", "lavender", "custom"):
-        errs.append("skin 必须是 default / vermilion / celadon / ink / lavender / custom")
+    # skin 现只控制自定义背景图开关（default / custom）；旧的 9 套预设名仍接受，加载时自动迁移到 accent_preset
+    if data.get("skin", "default") not in (
+        "default", "vermilion", "celadon", "ink", "lavender", "amber", "sakura", "ocean", "sandalwood", "custom"
+    ):
+        errs.append("skin 必须是 default / custom（旧的预设名 vermilion 等会自动迁移到 accent_preset）")
     if data.get("skin_file") is not None and not isinstance(data.get("skin_file"), str):
         errs.append("skin_file 必须是字符串路径或 null")
+    imgs = data.get("skin_images")
+    if imgs is not None:
+        if not isinstance(imgs, list) or not all(isinstance(x, str) for x in imgs):
+            errs.append("skin_images 必须是图片路径字符串数组")
+        elif len(imgs) > 6:
+            errs.append("skin_images 最多 6 张自定义皮肤图片")
     sl = data.get("skin_level")
     if sl is not None and (isinstance(sl, bool) or not isinstance(sl, int) or not (0 <= sl <= 4)):
         errs.append("skin_level 必须是 0..4 的整数或 null")
+    sp = data.get("skin_level_pct")
+    if sp is not None and (isinstance(sp, bool) or not isinstance(sp, int) or not (0 <= sp <= 100)):
+        errs.append("skin_level_pct 必须是 0..100 的整数或 null")
+    if not isinstance(data.get("glass", False), bool):
+        errs.append("glass 必须是 true/false")
+    style_colors = data.get("style_colors")
+    if style_colors is not None:
+        role_keys = {"h1", "h2", "body", "accent", "special", "muted"}
+        if not isinstance(style_colors, dict):
+            errs.append("style_colors 必须是对象（键 h1/h2/body/accent/special/muted，值 #RRGGBB 或 #RRGGBBAA）")
+        else:
+            import re as _re
+            for rk, rv in style_colors.items():
+                if rk not in role_keys:
+                    errs.append(f"style_colors 不支持的键 {rk}（可用 h1/h2/body/accent/special/muted）")
+                elif not isinstance(rv, str) or not _re.fullmatch(r"#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?", rv):
+                    errs.append(f"style_colors.{rk} 必须是 #RRGGBB 或 #RRGGBBAA 颜色值")
+    st_size = data.get("style_text_size")
+    if st_size is not None and (isinstance(st_size, bool) or not isinstance(st_size, int) or not (90 <= st_size <= 115)):
+        errs.append("style_text_size 必须是 90..115 的整数或 null（百分比，默认 100）")
+    for k in ("style_bg_alpha", "style_card_alpha"):
+        v = data.get(k)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not (0 <= v <= 100)):
+            errs.append(f"{k} 必须是 0..100 的整数或 null（100=不透明）")
     if not isinstance(data.get("events_enabled", False), bool):
         errs.append("events_enabled 必须是 true/false")
     dt = data.get("default_time")
@@ -617,6 +667,15 @@ def cmd_config(d: Path, args: argparse.Namespace) -> None:
     disk = load_json(config_path(d), {})
     cfg = {**preset, **disk}
     cfg["chime"] = {**preset["chime"], **(disk.get("chime") or {})}
+    # 旧版把预设名写在 skin：迁到 accent_preset（仅当尚未设置时，避免覆盖新写入的预设颜色）
+    if cfg.get("skin") not in ("default", "custom"):
+        old_skin = str(cfg.get("skin") or "")
+        if cfg.get("accent_preset") in (None, "") and old_skin in (
+            "default", "vermilion", "celadon", "ink", "lavender", "amber", "sakura", "ocean", "sandalwood"
+        ):
+            cfg["accent_preset"] = old_skin
+        cfg["skin"] = "default"
+    touched: set[str] = set()
     for item in args.pairs:
         if "=" not in item:
             raise SystemExit(f"参数格式应为 key=value：{item}")
@@ -624,6 +683,7 @@ def cmd_config(d: Path, args: argparse.Namespace) -> None:
         key = key.strip()
         raw = raw.strip()
         if key == "city":
+            touched.add("city")
             if raw in ("", "null", "None"):
                 cfg["city"] = None
             elif raw.startswith("{"):
@@ -641,10 +701,26 @@ def cmd_config(d: Path, args: argparse.Namespace) -> None:
             if sub not in cfg["chime"]:
                 raise SystemExit(f"未知配置项：{key}")
             cfg["chime"][sub] = parse_scalar(raw)
-        elif key in ("mode", "auto_start", "tray_icon", "theme", "layout", "events_enabled", "default_time", "skin", "skin_level"):
+        elif key in ("mode", "auto_start", "tray_icon", "theme", "custom_base", "layout", "events_enabled", "default_time", "accent_preset", "skin", "skin_file", "skin_images", "skin_level", "skin_level_pct", "glass", "style_colors", "style_text_size", "style_bg_alpha", "style_card_alpha"):
+            touched.add(key)
             cfg[key] = parse_scalar(raw)
         else:
-            raise SystemExit(f"未知配置项：{key}（可用：mode city auto_start tray_icon theme layout events_enabled default_time skin skin_level chime.*）")
+            raise SystemExit(f"未知配置项：{key}（可用：mode city auto_start tray_icon theme custom_base layout events_enabled default_time accent_preset skin skin_file skin_images skin_level skin_level_pct glass style_colors style_text_size style_bg_alpha style_card_alpha chime.*）")
+    # style_colors 必须是对象（写 null 会回退为空对象 = 全部跟随主题）
+    if cfg.get("style_colors") is None:
+        cfg["style_colors"] = {}
+    style_keys = {"style_colors", "style_text_size", "style_bg_alpha", "style_card_alpha"}
+    if "theme" in touched:
+        # 显式指定主题：若切到 custom 且未给 custom_base，沿用此前明暗基准
+        if cfg.get("theme") == "custom" and not cfg.get("custom_base"):
+            cfg["custom_base"] = "system"
+    elif touched & style_keys and cfg.get("theme") != "custom":
+        # 只改文字色 / 字号 / 透明度：与界面操作一致，自动进入自定义外观模式并沿用当前明暗基准
+        base = cfg.get("theme")
+        if base not in ("light", "dark"):
+            base = "system"
+        cfg["theme"] = "custom"
+        cfg["custom_base"] = base
     save_config(d, cfg)
     print("已更新 config.json：")
     print(json.dumps(cfg, ensure_ascii=False, indent=2))

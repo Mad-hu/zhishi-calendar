@@ -2150,6 +2150,7 @@ impl EvUi {
         if !self.opened && self.popup.is_none() {
             return;
         }
+        crate::ui::begin_glass_frame(WIN_W, WIN_H, self.pointer);
         // 窗口底色：与主面板一致（预设皮肤渐变 / 自定义图片 cover + 可读性底衬，统一 10px 圆角透明）
         crate::ui::draw_panel_backdrop(p, s, WIN_W, WIN_H);
         self.draw_header(p, s);
@@ -2359,9 +2360,12 @@ impl EvUi {
         let w = CW;
         let hovered = self.hovered(Hot::Item(i));
         self.add_hot(Hot::Item(i), x, y, w, h);
-        // 卡片底
+        // 卡片底（液态玻璃开启时走玻璃表面）
         p.shadow_rrect(s, x, y + 1.0, w, h, 14.0, 6.0, 3.0, pal().shadow(0.06));
-        p.fill_rrect(s, x, y, w, h, 14.0, if hovered { pal().surface_hover } else { pal().surface });
+        crate::ui::fill_card(p, s, x, y, w, h, 14.0);
+        if hovered {
+            p.fill_rrect(s, x, y, w, h, 14.0, pal().hover(0.035));
+        }
         p.inset_border(s, x, y, w, h, 14.0, pal().line(0.07), 1.0);
         if it.group == "overdue" {
             // 左侧细条提示逾期
@@ -2880,8 +2884,16 @@ impl EvUi {
         focused: bool,
         font: f32,
     ) {
-        let bg = if focused { pal().surface } else { pal().chip_soft };
-        p.fill_rrect(s, x, y, w, h, 10.0, bg);
+        let bg = if focused {
+            crate::ui::fill_card(p, s, x, y, w, h, 10.0);
+            // 玻璃模式下 fill_card 已绘制底面，占位不再额外铺色
+            ColorF::new(0.0, 0.0, 0.0, 0.0)
+        } else {
+            pal().chip_soft
+        };
+        if !focused || !crate::ui::glass_enabled() {
+            p.fill_rrect(s, x, y, w, h, 10.0, bg);
+        }
         if focused {
             p.inset_border(s, x, y, w, h, 10.0, pal().accent, 1.6);
         } else {
@@ -3111,7 +3123,7 @@ impl EvUi {
 
     fn panel_bg(&mut self, p: &Painter, s: &DrawingSession, x: f32, y: f32, w: f32, h: f32) {
         p.shadow_rrect(s, x, y, w, h, 14.0, 10.0, 5.0, pal().shadow(0.22));
-        p.fill_rrect(s, x, y, w, h, 14.0, pal().surface);
+        crate::ui::fill_card_modal(p, s, x, y, w, h, 14.0);
         p.inset_border(s, x, y, w, h, 14.0, pal().line(0.12), 1.0);
         self.add_hot(Hot::PickBg, x, y, w, h);
     }
@@ -3352,7 +3364,7 @@ impl EvUi {
         let x = (WIN_W - w) / 2.0;
         let y = (WIN_H - h) / 2.0;
         p.shadow_rrect(s, x, y, w, h, 18.0, 18.0, 8.0, pal().shadow(0.25));
-        p.fill_rrect(s, x, y, w, h, 18.0, pal().surface);
+        crate::ui::fill_card_modal(p, s, x, y, w, h, 18.0);
         p.inset_border(s, x, y, w, h, 18.0, pal().line(0.08), 1.0);
         let t_k = Ts::new(12.0, W_NORMAL, 0.0);
         let th = p.text_height(&t_k);
@@ -3409,6 +3421,10 @@ impl EvUi {
         self.hot_clip = None;
         let Some(pop) = self.popup.clone() else { return };
         let (w, h) = Self::popup_card_size(&pop);
+        crate::ui::begin_glass_frame(w, h, self.pointer);
+        if crate::ui::glass_enabled() {
+            crate::ui::draw_panel_backdrop(p, s, w, h);
+        }
         self.draw_popup_card(p, s, &pop, 0.0, 0.0, w, h);
     }
 
@@ -3444,7 +3460,7 @@ impl EvUi {
                 extra_lines += 1;
             }
         }
-        p.fill_rrect(s, x, y, w, h, crate::ui::PANEL_CORNER_R, pal().surface);
+        crate::ui::fill_card_modal(p, s, x, y, w, h, crate::ui::PANEL_CORNER_R);
         p.inset_border(s, x, y, w, h, crate::ui::PANEL_CORNER_R, pal().line(0.08), 1.0);
 
         // 图标圆

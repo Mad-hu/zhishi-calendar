@@ -61,6 +61,7 @@ def seed_data(data_dir: Path) -> None:
     (data_dir / "notes.json").write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
     cfg = {
         "mode": "auto", "auto_start": True, "theme": "light", "layout": "portrait",
+        "accent_preset": "default",
         "events_enabled": True,
         "chime": {"on": True, "from": 8, "to": 22, "minute": 0, "sound": "chime", "file": "", "files": []},
         "default_time": "09:00",
@@ -86,7 +87,24 @@ SHOTS: list[tuple[str, str, dict[str, str]]] = [
         "ZHISHI_THEME": "dark", "ZHISHI_EVENTS": "1",
         "ZHISHI_SHOT_TITLE": "交房租", "ZHISHI_SHOT_TIME": "20:00",
     }),
-    ("settings-skin.png", "skin_tab", {"ZHISHI_THEME": "light", "ZHISHI_SKIN": "celadon"}),
+    ("settings-appearance.png", "appearance_tab", {"ZHISHI_THEME": "light"}),
+    ("color-picker.png", "cp_open", {"ZHISHI_THEME": "light"}),
+    # 液态玻璃 + 自定义背景图展示（示例背景 docs/backgrounds/aurora-demo.jpg，暗色外观 · 浓度 80%）
+    ("main-glass.jpg", "ok", {
+        "ZHISHI_THEME": "dark", "ZHISHI_EVENTS": "1",
+        "ZHISHI_SKIN": "custom", "ZHISHI_SKIN_FILE": "{BG}",
+        "ZHISHI_SKIN_LEVEL_PCT": "80", "ZHISHI_GLASS": "1",
+    }),
+    ("landscape-glass.jpg", "ok", {
+        "ZHISHI_THEME": "dark", "ZHISHI_EVENTS": "1", "ZHISHI_LAYOUT": "landscape",
+        "ZHISHI_SKIN": "custom", "ZHISHI_SKIN_FILE": "{BG}",
+        "ZHISHI_SKIN_LEVEL_PCT": "80", "ZHISHI_GLASS": "1",
+    }),
+    ("appearance-glass.jpg", "appearance_tab", {
+        "ZHISHI_THEME": "dark",
+        "ZHISHI_SKIN": "custom", "ZHISHI_SKIN_FILE": "{BG}",
+        "ZHISHI_SKIN_LEVEL_PCT": "80", "ZHISHI_GLASS": "1",
+    }),
     ("settings-features.png", "features", {"ZHISHI_THEME": "dark", "ZHISHI_EVENTS": "1"}),
     ("about.png", "about", {"ZHISHI_THEME": "light", "ZHISHI_UPDATE": "ready"}),
 ]
@@ -102,6 +120,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="zs") as tmp:
         work = Path(tmp)
         seed_data(work / "data")
+        # 示例自定义背景图（液态玻璃展示截图用；SHOTS 里的 {BG} 占位符替换为这份临时副本的绝对路径）
+        demo_bg = work / "data" / "aurora-demo.jpg"
+        demo_bg.write_bytes((ROOT / "docs" / "backgrounds" / "aurora-demo.jpg").read_bytes())
         for filename, state, extra in SHOTS:
             bmp = work / (filename + ".bmp")
             env = os.environ.copy()
@@ -116,12 +137,18 @@ def main() -> None:
                 "ZHISHI_NO_UPDATE": "1",
                 "ZHISHI_NO_HOLIDAY": "1",
             })
-            env.update(extra)
+            for k, v in extra.items():
+                env[k] = v.replace("{BG}", str(demo_bg))
             subprocess.run([str(exe)], env=env, cwd=str(work), timeout=60, check=True)
             if not bmp.is_file():
                 sys.exit(f"截图失败（未生成 BMP）：{filename} state={state}")
             out = OUT_DIR / filename
-            Image.open(bmp).save(out)
+            img = Image.open(bmp)
+            if out.suffix.lower() in (".jpg", ".jpeg"):
+                # 玻璃 + 照片背景的截图用高质量 JPEG，避免仓库里多出数 MB 的 PNG
+                img.convert("RGB").save(out, quality=92, optimize=True, progressive=True)
+            else:
+                img.save(out)
             print(f"saved {out.relative_to(ROOT)}  {Image.open(out).size}")
 
 

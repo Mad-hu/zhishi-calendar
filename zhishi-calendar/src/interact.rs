@@ -46,11 +46,13 @@ pub enum Hot {
     AutoStart,
     /// 常规设置里的「显示托盘图标」开关
     TrayIcon,
+    /// 常规设置里的「液态玻璃特效」开关
+    Glass,
     /// 关于页的「项目主页」卡片（跳转仓库）
     RepoLink,
     /// 关于页「软件更新」行：立即更新 / 检查更新
     UpdateAction,
-    /// 外观选择（0=跟随系统 1=浅色 2=深色）
+    /// 外观模式（0=自动 1=浅色 2=深色 3=自定义）
     Theme(u8),
     /// 布局选择（0=自动 1=竖版 2=左右）
     Layout(u8),
@@ -82,12 +84,27 @@ pub enum Hot {
     /// 功能页选择弹层：遮罩（点空白/关闭）与选项（0..=23 小时；100+m 分钟）
     StPickMask,
     StPickVal(u16),
-    /// 设置→皮肤：预设皮肤色卡（0..4）或自定义图片卡（5）
-    StSkin(u8),
-    /// 设置→皮肤：上传自定义皮肤图片按钮
+    /// 设置→外观：预设颜色色点（0..8）
+    StAccent(u8),
+    /// 设置→外观：文字角色色块（0..5，点开颜色选择器）
+    StColorChip(u8),
+    /// 设置→外观：自定义图库缩略图（点选切换背景图）
+    StSkinPick(u8),
+    /// 设置→外观：添加自定义背景图片（打开文件选择框）
     StSkinUpload,
-    /// 设置→皮肤：图片浓度档位（0..4）
-    StSkinLevel(u8),
+    /// 设置→外观：删除自定义背景图片（图库下标 0..5）
+    StSkinDelete(u8),
+    /// 设置→外观：滑块（0=文字大小 1=页面透明度 2=卡片透明度 3=背景图浓度）
+    StStyleSlider(u8),
+    /// 颜色选择器浮层：面板 / 色相-明度方块 / 色相条 / 透明度条 / HEX 输入 / 透明度输入 / 跟随主题 / 完成
+    CpPanel,
+    CpSv,
+    CpHue,
+    CpAlpha,
+    CpHex,
+    CpAlphaInput,
+    CpReset,
+    CpDone,
 }
 
 /// 需要宿主（窗口 / 网络 / 持久化）处理的动作。
@@ -110,6 +127,8 @@ pub enum Act {
     SetAutoStart(bool),
     /// 切换系统托盘图标显隐（并持久化）
     SetTrayIcon(bool),
+    /// 切换液态玻璃特效（并持久化）
+    SetGlass(bool),
     /// 手动重读磁盘上的 config.json（系统配置）
     ReloadCfg,
     /// 手动重读磁盘上的 notes.json（待办数据）
@@ -118,7 +137,7 @@ pub enum Act {
     OpenRepo,
     /// 软件更新：已就绪则立即更新，否则重新检查
     UpdateAction,
-    /// 切换外观（0=跟随系统 1=浅色 2=深色）
+    /// 切换外观模式（0=自动 1=浅色 2=深色 3=自定义）
     SetTheme(u8),
     /// 切换布局（0=自动 1=竖版 2=左右）
     SetLayout(u8),
@@ -138,12 +157,24 @@ pub enum Act {
     OpenDataDir,
     /// 打开 AI 技能说明（skills\zhishi-calendar\SKILL.md）
     OpenSkills,
-    /// 切换皮肤（0..4 预设索引；5 = 启用自定义图片皮肤，若尚未上传过图片则弹出上传对话框）
+    /// 选择预设颜色（0..8，写入 accent_preset 并清除自定义强调文字色；不改变外观模式）
+    SetAccentPreset(u8),
+    /// 选择自定义背景图图库中的某张（图库下标 0..5，并启用背景图）
     SetSkin(u8),
-    /// 打开本地图片选择框上传自定义皮肤图片
+    /// 打开本地图片选择框添加自定义背景图（最多 6 张）
     SkinPickFile,
-    /// 调整自定义皮肤图片浓度档位（0..4）
-    SetSkinLevel(u8),
+    /// 删除自定义图库中的图片（图库下标 0..5）
+    DeleteSkinImage(u8),
+    /// 调整背景图浓度百分比（0..100，滑块松手时提交保存）
+    SetSkinLevelPct(u8),
+    /// 自定义文字角色颜色（role 0..5；None = 跟随主题 / 清除覆盖）
+    SetRoleColor { role: u8, color: Option<crate::theme::RoleColor> },
+    /// 文字大小百分比（90..=115，滑块松手时提交保存）
+    SetStyleTextSize(u8),
+    /// 页面背景透明度百分比（0..=100）
+    SetStyleBgAlpha(u8),
+    /// 卡片透明度百分比（0..=100）
+    SetStyleCardAlpha(u8),
 }
 
 impl Ui {
@@ -256,6 +287,15 @@ impl Ui {
 
     pub fn pointer_move(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
+        if self.cp.as_ref().map_or(false, |c| c.drag != 0) {
+            let drag = self.cp.as_ref().map(|c| c.drag).unwrap_or(0);
+            self.update_cp_drag(drag, x, y);
+            return;
+        }
+        if let Some(k) = self.style_drag {
+            self.update_style_slider(k, x);
+            return;
+        }
         if !self.dragging {
             self.hover = self.hit(x, y);
         }
@@ -263,7 +303,144 @@ impl Ui {
 
     pub fn pointer_leave(&mut self) {
         self.pointer = (-1.0, -1.0);
-        self.hover = None;
+        if self.style_drag.is_none() && self.cp.as_ref().is_none_or(|c| c.drag == 0) {
+            self.hover = None;
+        }
+    }
+
+    /// 颜色选择器拖拽：更新 HSV / 透明度并实时写入当前角色颜色（自动进入自定义模式）。
+    fn update_cp_drag(&mut self, drag: u8, x: f32, y: f32) {
+        let Some(cp) = &mut self.cp else { return };
+        let tracks = cp.tracks.get();
+        match drag {
+            1 => {
+                let (tx, ty, tw, th) = tracks[0];
+                if tw > 1.0 && th > 1.0 {
+                    cp.sat = ((x - tx) / tw).clamp(0.0, 1.0);
+                    cp.val = (1.0 - (y - ty) / th).clamp(0.0, 1.0);
+                }
+            }
+            2 => {
+                let (tx, _ty, tw, _th) = tracks[1];
+                if tw > 1.0 {
+                    cp.hue = ((x - tx) / tw).clamp(0.0, 1.0) * 359.9;
+                }
+            }
+            3 => {
+                let (tx, _ty, tw, _th) = tracks[2];
+                if tw > 1.0 {
+                    cp.alpha = ((x - tx) / tw).clamp(0.0, 1.0);
+                }
+            }
+            _ => return,
+        }
+        let role = cp.role;
+        let col = cp.color();
+        crate::theme::set_role_color(role as usize, Some(col));
+        crate::theme::mark_custom();
+        self.theme = crate::theme::app_mode();
+    }
+
+    /// 提交颜色选择器输入框（HEX / 透明度数值），成功后写入角色颜色并产生保存动作。
+    fn commit_cp_input(&mut self) {
+        let Some(cp) = &mut self.cp else { return };
+        cp.drag = 0;
+        if cp.focus == 0 {
+            return;
+        }
+        let focus = cp.focus;
+        cp.focus = 0;
+        let buf = std::mem::take(&mut cp.buf);
+        let role = cp.role;
+        let mut commit: Option<Option<crate::theme::RoleColor>> = None;
+        match focus {
+            1 => {
+                if let Some(c) = crate::theme::RoleColor::parse(&buf) {
+                    let n = buf.trim().trim_start_matches('#').len();
+                    let (h, s, v, _) = c.to_hsva();
+                    cp.hue = h;
+                    cp.sat = s;
+                    cp.val = v;
+                    if n == 8 {
+                        cp.alpha = c.a as f32 / 255.0;
+                    }
+                    let col = cp.color();
+                    crate::theme::set_role_color(role as usize, Some(col));
+                    crate::theme::mark_custom();
+                    commit = Some(Some(col));
+                }
+            }
+            2 => {
+                if let Ok(n) = buf.trim().parse::<u32>() {
+                    cp.alpha = n.min(100) as f32 / 100.0;
+                    let col = cp.color();
+                    crate::theme::set_role_color(role as usize, Some(col));
+                    crate::theme::mark_custom();
+                    commit = Some(Some(col));
+                }
+            }
+            _ => {}
+        }
+        if let Some(color) = commit {
+            self.acts.push(Act::SetRoleColor { role, color });
+        }
+    }
+
+    /// 根据指针 x 更新外观页滑块（拖拽 / 点击轨道时调用，松手才提交保存）。
+    /// 0=文字大小 1=页面背景透明度 2=卡片透明度 3=背景图浓度（前三者改动即进入自定义模式）。
+    fn update_style_slider(&mut self, k: u8, x: f32) {
+        let tracks = self.style_tracks.get();
+        let Some(&(left, w)) = tracks.get(k as usize) else { return };
+        if w <= 1.0 {
+            return;
+        }
+        let f = ((x - left) / w).clamp(0.0, 1.0);
+        let mut touched = false;
+        match k {
+            0 => {
+                let v = 90 + (f * 25.0).round() as u8;
+                if v != crate::theme::style_text_size() {
+                    crate::theme::set_style_text_size(v);
+                    crate::theme::mark_custom();
+                    touched = true;
+                }
+            }
+            1 => {
+                let v = (f * 100.0).round() as u8;
+                if v != crate::theme::style_bg_alpha() {
+                    crate::theme::set_style_bg_alpha(v);
+                    crate::theme::mark_custom();
+                    touched = true;
+                }
+            }
+            2 => {
+                let v = (f * 100.0).round() as u8;
+                if v != crate::theme::style_card_alpha() {
+                    crate::theme::set_style_card_alpha(v);
+                    crate::theme::mark_custom();
+                    touched = true;
+                }
+            }
+            _ => {
+                let pct = (f * 100.0).round() as u8;
+                if pct != crate::ui::skin_level_pct() {
+                    crate::ui::set_skin_level_pct(pct);
+                }
+            }
+        }
+        if touched {
+            self.theme = crate::theme::app_mode();
+        }
+    }
+
+    fn commit_style_slider(&mut self, k: u8) {
+        let act = match k {
+            0 => Act::SetStyleTextSize(crate::theme::style_text_size()),
+            1 => Act::SetStyleBgAlpha(crate::theme::style_bg_alpha()),
+            2 => Act::SetStyleCardAlpha(crate::theme::style_card_alpha()),
+            _ => Act::SetSkinLevelPct(crate::ui::skin_level_pct()),
+        };
+        self.acts.push(act);
     }
 
     pub fn mouse_down(&mut self, x: f32, y: f32) {
@@ -271,6 +448,27 @@ impl Ui {
         let h = self.hit(x, y);
         self.down = h;
         self.hover = h;
+        if let Some(Hot::StStyleSlider(k)) = h {
+            self.style_drag = Some(k);
+            self.update_style_slider(k, x);
+            return;
+        }
+        match h {
+            Some(Hot::CpSv) | Some(Hot::CpHue) | Some(Hot::CpAlpha) => {
+                let d = match h {
+                    Some(Hot::CpSv) => 1,
+                    Some(Hot::CpHue) => 2,
+                    _ => 3,
+                };
+                if let Some(cp) = &mut self.cp {
+                    cp.drag = d;
+                    cp.focus = 0;
+                }
+                self.update_cp_drag(d, x, y);
+                return;
+            }
+            _ => {}
+        }
         if h == Some(Hot::Titlebar) {
             self.dragging = true;
         }
@@ -278,6 +476,28 @@ impl Ui {
 
     pub fn mouse_up(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
+        if let Some(k) = self.style_drag.take() {
+            self.update_style_slider(k, x);
+            self.down = None;
+            self.hover = self.hit(x, y);
+            self.commit_style_slider(k);
+            return;
+        }
+        if self.cp.as_ref().map_or(false, |c| c.drag != 0) {
+            let act = self.cp.as_mut().map(|cp| {
+                cp.drag = 0;
+                Act::SetRoleColor {
+                    role: cp.role,
+                    color: Some(cp.color()),
+                }
+            });
+            if let Some(a) = act {
+                self.acts.push(a);
+            }
+            self.down = None;
+            self.hover = self.hit(x, y);
+            return;
+        }
         let was_drag = self.dragging;
         self.dragging = false;
         let up = self.hit(x, y);
@@ -387,6 +607,8 @@ impl Ui {
                 if stop_audio {
                     self.acts.push(Act::StopAudio);
                 }
+                self.cp = None;
+                self.style_drag = None;
             }
             Hot::Opt(mode) => self.click_mode(mode),
             Hot::StChip(i) => self.click_chip(i),
@@ -407,6 +629,14 @@ impl Ui {
                     st.tray_icon = v;
                 }
                 self.acts.push(Act::SetTrayIcon(v));
+            }
+            Hot::Glass => {
+                let v = !self.glass;
+                self.glass = v;
+                if let Some(st) = &mut self.settings {
+                    st.glass = v;
+                }
+                self.acts.push(Act::SetGlass(v));
             }
             Hot::StReloadCfg => {
                 self.cfg_reload_flash_until = self.now + 1.8;
@@ -514,14 +744,57 @@ impl Ui {
             Hot::StChimeFile if self.settings.as_ref().is_none_or(|st| st.chime.on) => {
                 self.acts.push(Act::ChimePickFile);
             }
-            Hot::StSkin(i) => {
+            Hot::StAccent(i) => {
+                self.acts.push(Act::SetAccentPreset(i));
+            }
+            Hot::StColorChip(r) => {
+                let same = matches!(&self.cp, Some(cp) if cp.role == r);
+                if same {
+                    self.commit_cp_input();
+                    self.cp = None;
+                } else {
+                    self.cp = Some(crate::ui::CpState::for_role(r));
+                }
+            }
+            Hot::StSkinPick(i) => {
                 self.acts.push(Act::SetSkin(i));
             }
             Hot::StSkinUpload => {
                 self.acts.push(Act::SkinPickFile);
             }
-            Hot::StSkinLevel(lv) => {
-                self.acts.push(Act::SetSkinLevel(lv));
+            Hot::StSkinDelete(i) => {
+                self.acts.push(Act::DeleteSkinImage(i));
+            }
+            Hot::StStyleSlider(_) | Hot::CpPanel | Hot::CpSv | Hot::CpHue | Hot::CpAlpha => {}
+            Hot::CpHex => {
+                if self.cp.as_ref().is_some_and(|c| c.focus != 0) {
+                    self.commit_cp_input();
+                }
+                if let Some(cp) = &mut self.cp {
+                    cp.focus = 1;
+                    cp.buf = cp.color().to_hex6();
+                }
+            }
+            Hot::CpAlphaInput => {
+                if self.cp.as_ref().is_some_and(|c| c.focus != 0) {
+                    self.commit_cp_input();
+                }
+                if let Some(cp) = &mut self.cp {
+                    cp.focus = 2;
+                    cp.buf = format!("{}", (cp.alpha * 100.0).round() as u32);
+                }
+            }
+            Hot::CpReset => {
+                if let Some(cp) = &self.cp {
+                    let role = cp.role;
+                    crate::theme::set_role_color(role as usize, None);
+                    self.acts.push(Act::SetRoleColor { role, color: None });
+                }
+                self.cp = None;
+            }
+            Hot::CpDone => {
+                self.commit_cp_input();
+                self.cp = None;
             }
             _ => {}
         }
@@ -548,6 +821,33 @@ impl Ui {
                 st.suggest = None;
                 st.focus = false;
             }
+        }
+
+        // 4) 点击颜色选择器与角色色块以外区域 → 提交输入并关闭选择器
+        if self.cp.is_some()
+            && !matches!(
+                h,
+                Hot::CpPanel
+                    | Hot::CpSv
+                    | Hot::CpHue
+                    | Hot::CpAlpha
+                    | Hot::CpHex
+                    | Hot::CpAlphaInput
+                    | Hot::CpReset
+                    | Hot::CpDone
+                    | Hot::StColorChip(_)
+            )
+        {
+            if matches!(h, Hot::StAccent(_)) {
+                // 点击预设色点会清除自定义强调文字色：放弃未提交的输入
+                if let Some(cp) = &mut self.cp {
+                    cp.focus = 0;
+                    cp.buf.clear();
+                }
+            } else {
+                self.commit_cp_input();
+            }
+            self.cp = None;
         }
     }
 
@@ -641,11 +941,14 @@ impl Ui {
 
     pub fn open_settings(&mut self) {
         self.close_picker();
+        self.cp = None;
+        self.style_drag = None;
         self.settings = Some(Settings::new(self.wx_mode, &self.city_name));
         if let Some(st) = &mut self.settings {
             st.geo_failed = self.geo_failed;
             st.auto_start = self.auto_start;
             st.tray_icon = self.tray_icon;
+            st.glass = self.glass;
             st.ev_on = self.events_on;
             st.ev_count = self.ev_count;
             st.ev_mem = self.ev_mem.clone();
@@ -655,11 +958,11 @@ impl Ui {
         self.search_due = None;
     }
 
-    /// 打开设置并直接进入「皮肤」页（标题栏快捷皮肤按钮）。
+    /// 打开设置并直接进入「外观」页（标题栏快捷外观按钮）。
     pub fn open_settings_skin(&mut self) {
         self.open_settings();
         if let Some(st) = &mut self.settings {
-            st.tab = StTab::Skin;
+            st.tab = StTab::Appearance;
             st.scroll = 0.0;
         }
     }
@@ -668,8 +971,9 @@ impl Ui {
     /// 接管时同步刷新 hover（滚动后指针下的控件可能已变化）。
     pub fn settings_wheel(&mut self, delta: f32) -> bool {
         let max = self.settings_max_scroll.get();
+        let cp_open = self.cp.is_some();
         let Some(st) = &mut self.settings else { return false };
-        if st.pick.is_some() || st.confirm_del.is_some() || max <= 0.5 {
+        if st.pick.is_some() || st.confirm_del.is_some() || cp_open || max <= 0.5 {
             return true;
         }
         let next = (st.scroll - delta * 0.35).clamp(0.0, max);
@@ -686,6 +990,8 @@ impl Ui {
         }
         self.settings = None;
         self.search_due = None;
+        self.style_drag = None;
+        self.cp = None;
     }
 
     fn open_modal(&mut self) {
@@ -815,7 +1121,36 @@ impl Ui {
             }
         }
 
+        // 颜色选择器输入框获得焦点时的编辑键
+        if self.cp.as_ref().map_or(false, |c| c.focus != 0) {
+            match vk {
+                Self::VK_ESCAPE => {
+                    if let Some(cp) = &mut self.cp {
+                        cp.focus = 0;
+                        cp.buf.clear();
+                    }
+                    return true;
+                }
+                Self::VK_BACK => {
+                    if let Some(cp) = &mut self.cp {
+                        cp.buf.pop();
+                    }
+                    return true;
+                }
+                Self::VK_RETURN => {
+                    self.commit_cp_input();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
         if vk == Self::VK_ESCAPE {
+            if self.cp.is_some() {
+                self.commit_cp_input();
+                self.cp = None;
+                return true;
+            }
             if self.settings.as_ref().map_or(false, |st| st.suggest.is_some()) {
                 if let Some(st) = &mut self.settings {
                     st.suggest = None;
@@ -887,6 +1222,27 @@ impl Ui {
 
     /// 字符输入（WM_CHAR）。
     pub fn char_input(&mut self, ch: char) {
+        if let Some(cp) = &mut self.cp {
+            if cp.focus != 0 {
+                if ch.is_control() {
+                    return;
+                }
+                match cp.focus {
+                    1 => {
+                        if (ch.is_ascii_hexdigit() || ch == '#') && cp.buf.chars().count() < 9 {
+                            cp.buf.push(ch);
+                        }
+                    }
+                    2 => {
+                        if ch.is_ascii_digit() && cp.buf.chars().count() < 3 {
+                            cp.buf.push(ch);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        }
         if !self.in_search_input() {
             return;
         }

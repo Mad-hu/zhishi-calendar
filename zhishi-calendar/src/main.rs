@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+#![recursion_limit = "512"]
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -812,7 +813,7 @@ fn pick_skin_dialog(owner: *mut c_void) -> Option<String> {
     let filter: Vec<u16> = "图片文件\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff\0PNG 图片\0*.png\0JPEG 图片\0*.jpg;*.jpeg\0所有文件\0*.*\0\0"
         .encode_utf16()
         .collect();
-    let title: Vec<u16> = "选择皮肤背景图片".encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "选择背景图片".encode_utf16().chain(std::iter::once(0)).collect();
     let def_ext: Vec<u16> = "png".encode_utf16().chain(std::iter::once(0)).collect();
     let mut ofn = OpenFileNameW {
         l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
@@ -893,35 +894,141 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
         .map(|v| v.clamp(1.0, 4.0))
         .unwrap_or(1.0);
     let state = std::env::var("ZHISHI_STATE").unwrap_or_default();
-    if let Ok(t) = std::env::var("ZHISHI_THEME") {
-        theme::apply_pref(&t);
-    }
+    let cfg0 = store::load();
+    // 外观模式（ZHISHI_THEME：system/auto|light|dark|custom，或配置）+ 自定义明暗基准（ZHISHI_CUSTOM_BASE）
+    let env_theme = std::env::var("ZHISHI_THEME").ok().filter(|v| !v.is_empty());
+    let env_base = std::env::var("ZHISHI_CUSTOM_BASE").ok().filter(|v| !v.is_empty());
+    let pref = env_theme.clone().unwrap_or_else(|| cfg0.theme.clone());
+    let app_mode = theme::theme_index(&pref);
+    let app_base = match env_base.as_deref() {
+        Some("light") => theme::APP_LIGHT,
+        Some("dark") => theme::APP_DARK,
+        Some("auto") | Some("system") => theme::APP_AUTO,
+        _ => theme::theme_index(cfg0.custom_base.as_deref().unwrap_or("system")),
+    };
+    theme::apply_appearance(app_mode, app_base);
     let device = GpuDevice::new_warp()?;
     let painter = Painter::new(&device);
     let (today, hms) = now_parts();
     let mut ui = Ui::new(today, hms);
     ui.hms = hms;
-    let cfg0 = store::load();
-    // 皮肤离屏测试支持：ZHISHI_SKIN（皮肤 id）/ ZHISHI_SKIN_FILE（自定义图片路径）/ ZHISHI_SKIN_LEVEL（0..4）
-    let skin_name = std::env::var("ZHISHI_SKIN").unwrap_or_else(|_| cfg0.skin.clone());
+    // 预设颜色（ZHISHI_PRESET 覆盖配置；旧版 ZHISHI_SKIN=预设名亦兼容为预设颜色）
+    let preset_override = std::env::var("ZHISHI_PRESET")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("ZHISHI_SKIN")
+                .ok()
+                .filter(|v| theme::SKIN_PRESETS.iter().any(|(k, _)| *k == v))
+        });
+    theme::set_accent_preset(preset_override.as_deref().unwrap_or_else(|| cfg0.accent_preset.as_deref().unwrap_or("default")));
+    // 背景图离屏测试支持：ZHISHI_SKIN（default/custom）/ ZHISHI_SKIN_FILE（自定义图片路径）
+    let skin_name = std::env::var("ZHISHI_SKIN")
+        .ok()
+        .filter(|v| v == "custom" || v == "default")
+        .unwrap_or_else(|| cfg0.skin.clone());
     theme::set_skin(&skin_name);
+    let mut gallery: Vec<std::path::PathBuf> = cfg0.skin_images.iter().map(std::path::PathBuf::from).collect();
+    // 离屏截图：ZHISHI_SKIN_IMAGES 用分号分隔多张自定义皮肤图，覆盖配置中的图库（用于验证多图图库 UI）
+    if let Ok(v) = std::env::var("ZHISHI_SKIN_IMAGES") {
+        gallery = v
+            .split(';')
+            .map(|part| part.trim())
+            .filter(|part| !part.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+    }
+    if let Some(f) = &cfg0.skin_file {
+        let pb = std::path::PathBuf::from(f);
+        if !gallery.contains(&pb) {
+            gallery.insert(0, pb);
+        }
+    }
     let skin_file = std::env::var("ZHISHI_SKIN_FILE")
         .ok()
+        .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| cfg0.skin_file.as_ref().map(std::path::PathBuf::from));
+    if let Some(pb) = &skin_file {
+        if !gallery.contains(pb) {
+            gallery.insert(0, pb.clone());
+        }
+    }
+    theme::set_skin_gallery(gallery);
     theme::set_custom_skin_file(skin_file);
-    let skin_lv = std::env::var("ZHISHI_SKIN_LEVEL")
+    // 浓度：ZHISHI_SKIN_LEVEL_PCT（0..100）优先，其次旧档位 ZHISHI_SKIN_LEVEL（0..4），最后配置
+    let skin_pct = std::env::var("ZHISHI_SKIN_LEVEL_PCT")
         .ok()
         .and_then(|s| s.parse::<u8>().ok())
-        .or(cfg0.skin_level)
-        .unwrap_or(2);
-    zhishi_calendar::ui::set_skin_level(skin_lv);
+        .or_else(|| {
+            std::env::var("ZHISHI_SKIN_LEVEL")
+                .ok()
+                .and_then(|s| s.parse::<u8>().ok())
+                .map(|lv| lv.min(4) * 25)
+        })
+        .or(cfg0.skin_level_pct)
+        .or_else(|| cfg0.skin_level.map(|lv| lv.min(4) * 25))
+        .unwrap_or(50);
+    zhishi_calendar::ui::set_skin_level_pct(skin_pct.min(100));
     ui.tray_icon = cfg0.tray_icon.unwrap_or(true);
+    // 液态玻璃特效：配置优先，离屏截图冒烟可用 ZHISHI_GLASS=1/0 覆盖
+    ui.glass = match std::env::var("ZHISHI_GLASS").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => cfg0.glass,
+    };
+    zhishi_calendar::ui::set_glass_enabled(ui.glass);
+    // 外观自定义样式（文字角色颜色 / 字号 / 透明度）：配置为主，离屏冒烟可用环境变量覆盖
+    let env_u8 = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u8>().ok());
+    let sz_env = env_u8("ZHISHI_STYLE_TEXT_SIZE");
+    let bg_env = env_u8("ZHISHI_STYLE_BG_ALPHA");
+    let ca_env = env_u8("ZHISHI_STYLE_CARD_ALPHA");
+    let mut env_style_touched = sz_env.is_some() || bg_env.is_some() || ca_env.is_some();
+    theme::set_style_text_size(sz_env.or(cfg0.style_text_size).unwrap_or(100));
+    theme::set_style_bg_alpha(bg_env.or(cfg0.style_bg_alpha).unwrap_or(100));
+    theme::set_style_card_alpha(ca_env.or(cfg0.style_card_alpha).unwrap_or(100));
+    for (i, id) in theme::ROLE_IDS.iter().enumerate() {
+        let c = cfg0.style_colors.get(*id).and_then(|s| theme::RoleColor::parse(s));
+        theme::set_role_color(i, c);
+    }
+    // ZHISHI_STYLE_COLORS="h2=#112233,accent=#ff8800cc" 或 ZHISHI_ROLE_ACCENT=#RRGGBB
+    if let Ok(v) = std::env::var("ZHISHI_STYLE_COLORS") {
+        for part in v.split(',') {
+            if let Some((k, val)) = part.split_once('=') {
+                if let Some(i) = theme::ROLE_IDS.iter().position(|id| *id == k.trim()) {
+                    if let Some(c) = theme::RoleColor::parse(val) {
+                        theme::set_role_color(i, Some(c));
+                        env_style_touched = true;
+                    }
+                }
+            }
+        }
+    }
+    for (i, id) in theme::ROLE_IDS.iter().enumerate() {
+        let key = format!("ZHISHI_ROLE_{}", id.to_ascii_uppercase());
+        if let Ok(val) = std::env::var(&key) {
+            if let Some(c) = theme::RoleColor::parse(&val) {
+                theme::set_role_color(i, Some(c));
+                env_style_touched = true;
+            }
+        }
+    }
+    // 传了自定义样式环境变量而当前不是自定义模式 → 自动进入自定义（沿用当前明暗基准）
+    if env_style_touched && !theme::custom_on() {
+        let base_now = if app_mode == theme::APP_CUSTOM { app_base } else { app_mode };
+        theme::apply_appearance(theme::APP_CUSTOM, base_now);
+    }
+    // 离屏截图/调试：ZHISHI_POINTER="x,y" 模拟指针位置（用于验证液态玻璃卡片高光跟随）
+    if let Ok(v) = std::env::var("ZHISHI_POINTER") {
+        if let Some((x, y)) = v.split_once(',') {
+            if let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) {
+                ui.pointer = (x, y);
+            }
+        }
+    }
     ui.chime = cfg0.chime.clone();
     ui.default_time = cfg0.default_time.clone().unwrap_or_else(|| "09:00".into());
-    if let Ok(t) = std::env::var("ZHISHI_THEME") {
-        ui.theme = theme::theme_index(&t);
-    }
+    ui.theme = theme::app_mode();
     if let Ok(v) = std::env::var("ZHISHI_LAYOUT") {
         match v.as_str() {
             "landscape" => {
@@ -1164,99 +1271,132 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
         }
     }
 
-    match state.as_str() {
-        "settings" | "settings_city" | "settings_sug" | "settings_sug6" | "about" | "settings_help" | "features" | "skin_tab"
-        | "features_pick" | "features_hour" | "features_custom" | "features_del" | "features_play" | "features_chime_off" => {
-            use zhishi_calendar::ui_settings::{Settings, StTab, WxMode};
-            let mut st = Settings::new(WxMode::Auto, "北京");
-            st.geo_failed = true;
-            ui.geo_failed = true;
-            let auto_on = std::env::var("ZHISHI_AUTOSTART").as_deref() != Ok("0");
-            ui.auto_start = auto_on;
-            st.auto_start = auto_on;
-            st.tray_icon = ui.tray_icon;
-            st.ev_on = ui.events_on;
-            st.ev_mem = ui.ev_mem.clone();
-            st.ev_count = ui.ev_count;
-            st.chime = ui.chime.clone();
-            match state.as_str() {
-                "skin_tab" => {
-                    st.tab = StTab::Skin;
-                }
-                "settings_city" => {
-                    st.mode = WxMode::City;
-                }
-                "features" | "features_pick" | "features_hour" | "features_custom" | "features_del" | "features_play" | "features_chime_off" => {
-                    st.tab = StTab::Features;
-                    st.chime.on = true;
-                    if state == "features_custom" || state == "features_del" {
-                        st.chime.files = vec![
-                            r"D:\Music\周杰伦 - 晴天.mp3".to_string(),
-                            r"D:\Music\Taylor Swift - Love Story.wav".to_string(),
-                            r"D:\Music\夜的钢琴曲五.flac".to_string(),
-                        ];
-                        st.chime.sound = "custom".into();
-                        st.chime.file = st.chime.files[0].clone();
-                    }
-                    if state == "features_del" {
-                        st.confirm_del = Some(st.chime.files[0].clone());
-                    }
-                    if state == "features_chime_off" {
-                        st.chime.on = false;
-                    }
-                    if state == "features_pick" {
-                        st.pick = Some(zhishi_calendar::ui_settings::StPickKind::EndHour);
-                    } else if state == "features_hour" {
-                        st.pick = Some(zhishi_calendar::ui_settings::StPickKind::StartHour);
-                    }
-                }
-                "settings_sug" => {
-                    st.mode = WxMode::City;
-                    st.query = "上".into();
-                    st.focus = true;
-                    st.suggest = Some(Vec::new());
-                }
-                "settings_sug6" => {
-                    st.mode = WxMode::City;
-                    st.query = "上".into();
-                    st.focus = true;
-                    let items = [
-                        ("上海", "上海市"),
-                        ("上饶", "江西省"),
-                        ("上虞", "浙江省"),
-                        ("上杭", "福建省"),
-                        ("上栗", "江西省"),
-                        ("上蔡", "河南省"),
+    let settings_state = matches!(
+        state.as_str(),
+        "settings"
+            | "settings_city"
+            | "settings_sug"
+            | "settings_sug6"
+            | "about"
+            | "settings_help"
+            | "features"
+            | "appearance_tab"
+            | "cp_open"
+            | "skin_tab"
+            | "style_tab"
+            | "features_pick"
+            | "features_hour"
+            | "features_custom"
+            | "features_del"
+            | "features_play"
+            | "features_chime_off"
+    );
+    if settings_state {
+        use zhishi_calendar::ui_settings::{Settings, StTab, WxMode};
+        let mut st = Settings::new(WxMode::Auto, "北京");
+        st.geo_failed = true;
+        ui.geo_failed = true;
+        let auto_on = std::env::var("ZHISHI_AUTOSTART").as_deref() != Ok("0");
+        ui.auto_start = auto_on;
+        st.auto_start = auto_on;
+        st.tray_icon = ui.tray_icon;
+        st.glass = ui.glass;
+        st.ev_on = ui.events_on;
+        st.ev_mem = ui.ev_mem.clone();
+        st.ev_count = ui.ev_count;
+        st.chime = ui.chime.clone();
+        match state.as_str() {
+            "skin_tab" | "style_tab" | "appearance_tab" | "cp_open" => {
+                st.tab = StTab::Appearance;
+            }
+            "settings_city" => {
+                st.mode = WxMode::City;
+            }
+            "features" | "features_pick" | "features_hour" | "features_custom" | "features_del" | "features_play" | "features_chime_off" => {
+                st.tab = StTab::Features;
+                st.chime.on = true;
+                if state == "features_custom" || state == "features_del" {
+                    st.chime.files = vec![
+                        r"D:\Music\周杰伦 - 晴天.mp3".to_string(),
+                        r"D:\Music\Taylor Swift - Love Story.wav".to_string(),
+                        r"D:\Music\夜的钢琴曲五.flac".to_string(),
                     ];
-                    st.suggest = Some(
-                        items
-                            .iter()
-                            .map(|(n, sub)| SgItem {
-                                name: (*n).into(),
-                                sub: (*sub).into(),
-                                lat: 0.0,
-                                lon: 0.0,
-                            })
-                            .collect(),
-                    );
+                    st.chime.sound = "custom".into();
+                    st.chime.file = st.chime.files[0].clone();
                 }
-                "about" => {
-                    st.tab = StTab::About;
+                if state == "features_del" {
+                    st.confirm_del = Some(st.chime.files[0].clone());
                 }
-                _ => {}
+                if state == "features_chime_off" {
+                    st.chime.on = false;
+                }
+                if state == "features_pick" {
+                    st.pick = Some(zhishi_calendar::ui_settings::StPickKind::EndHour);
+                } else if state == "features_hour" {
+                    st.pick = Some(zhishi_calendar::ui_settings::StPickKind::StartHour);
+                }
             }
-            if let Ok(v) = std::env::var("ZHISHI_SCROLL") {
-                st.scroll = v.parse::<f32>().unwrap_or(0.0);
+            "settings_sug" => {
+                st.mode = WxMode::City;
+                st.query = "上".into();
+                st.focus = true;
+                st.suggest = Some(Vec::new());
             }
-            ui.settings = Some(st);
-            if state == "features_play" {
-                ui.sound_playing = true;
-                ui.sound_until = ui.now + 60.0;
+            "settings_sug6" => {
+                st.mode = WxMode::City;
+                st.query = "上".into();
+                st.focus = true;
+                let items = [
+                    ("上海", "上海市"),
+                    ("上饶", "江西省"),
+                    ("上虞", "浙江省"),
+                    ("上杭", "福建省"),
+                    ("上栗", "江西省"),
+                    ("上蔡", "河南省"),
+                ];
+                st.suggest = Some(
+                    items
+                        .iter()
+                        .map(|(n, sub)| SgItem {
+                            name: (*n).into(),
+                            sub: (*sub).into(),
+                            lat: 0.0,
+                            lon: 0.0,
+                        })
+                        .collect(),
+                );
             }
-            if state == "settings_help" {
-                ui.hover = Some(zhishi_calendar::interact::Hot::Help);
+            "about" => {
+                st.tab = StTab::About;
             }
+            _ => {}
         }
+        if let Ok(v) = std::env::var("ZHISHI_SCROLL") {
+            st.scroll = v.parse::<f32>().unwrap_or(0.0);
+        }
+        ui.settings = Some(st);
+        // 颜色选择器打开态：ZHISHI_STATE=cp_open 或 ZHISHI_CP_OPEN=1 + ZHISHI_CP_ROLE=accent|h1|h2|body|special|muted
+        let cp_req = state == "cp_open" || std::env::var("ZHISHI_CP_OPEN").as_deref() == Ok("1");
+        if cp_req {
+            let spec = std::env::var("ZHISHI_CP_ROLE").unwrap_or_else(|_| "accent".into());
+            let role = theme::ROLE_IDS
+                .iter()
+                .position(|id| *id == spec.as_str())
+                .map(|i| i as u8)
+                .or_else(|| spec.parse::<u8>().ok())
+                .unwrap_or(theme::ROLE_ACCENT as u8)
+                .min(theme::ROLE_COUNT as u8 - 1);
+            ui.cp = Some(zhishi_calendar::ui::CpState::for_role(role));
+        }
+        if state == "features_play" {
+            ui.sound_playing = true;
+            ui.sound_until = ui.now + 60.0;
+        }
+        if state == "settings_help" {
+            ui.hover = Some(zhishi_calendar::interact::Hot::Help);
+        }
+    }
+    match state.as_str() {
         "pick_y" | "pick_m" => {
             use zhishi_calendar::ui::{Picker, PickerKind};
             let kind = if state == "pick_y" { PickerKind::Year } else { PickerKind::Month };
@@ -1405,6 +1545,8 @@ struct App {
     pending_audio_pick: bool,
     /// 请求打开自定义皮肤图片选择框（同样在渲染循环借用释放后执行）
     pending_skin_pick: bool,
+    /// 待延迟重试删除的自定义皮肤图片副本：(路径, 已重试次数)。删除瞬间位图缓存 / 合成器可能仍持有文件句柄
+    pending_skin_deletes: Vec<(std::path::PathBuf, u8)>,
     /// 日历悬停气泡缓存对应的日期键
     ev_tip_key: Option<String>,
     /// 正在退出：已还原时钟并卸载钩子，禁止任何再次附着（消息循环收尾还会再跑一帧 render）
@@ -1476,6 +1618,17 @@ impl App {
         self.cfg_sig = store::file_sig(&store::config_path());
     }
 
+    /// 自定义文字颜色 / 字号 / 透明度生效后，若主题因 mark_custom 进入了自定义模式，
+    /// 把外观模式与明暗基准同步回配置（并更新设置页分段选中态）。
+    fn sync_custom_mode(&mut self) {
+        if theme::custom_on() && self.cfg.theme != "custom" {
+            let base = theme::custom_base();
+            self.cfg.custom_base = Some(theme::theme_pref(base).to_string());
+            self.cfg.theme = "custom".into();
+            self.ui.theme = theme::APP_CUSTOM;
+        }
+    }
+
     /// 把用户选择的皮肤图片复制到数据目录 `skins/` 下并启用 custom 皮肤。
     /// 复制而非引用原图路径，避免用户移动/删除原图或 U 盘拔出后皮肤失效。
     fn apply_skin_image(&mut self, src: &str) -> Result<(), String> {
@@ -1496,34 +1649,57 @@ impl App {
             return Err("不支持的图片格式（支持 PNG/JPG/BMP/WebP/GIF/TIFF）".into());
         }
 
+        let mut gallery = effective_skin_gallery(&self.cfg);
+        if gallery.len() >= theme::MAX_SKIN_IMAGES {
+            return Err(format!(
+                "最多保存 {} 张自定义背景图，请先删除不用的图片",
+                theme::MAX_SKIN_IMAGES
+            ));
+        }
         let skins_dir = store::dir().join("skins");
         std::fs::create_dir_all(&skins_dir).map_err(|e| format!("无法创建 skins 目录：{e}"))?;
-        let tmp_file = skins_dir.join("custom_bg.part");
+        // 每次上传写入一个独立的新文件名：正在显示旧图时，旧文件可能仍被位图缓存持有句柄，
+        // 绝不直接覆盖/重命名它，从而避免“另一个程序正在使用此文件”导致添加失败。
+        let keep_name = new_skin_file_name(&ext);
+        let tmp_file = skins_dir.join(format!("{keep_name}.part"));
         std::fs::copy(src_p, &tmp_file).map_err(|e| format!("复制图片失败：{e}"))?;
-        // 清理旧的 custom_bg.<其它图片扩展名> 副本，只保留最新一份（绝不匹配正在写入的 custom_bg.part）
-        let keep_name = format!("custom_bg.{ext}");
+        let dst = skins_dir.join(&keep_name);
+        if dst.exists() {
+            let _ = std::fs::remove_file(&dst);
+        }
+        std::fs::rename(&tmp_file, &dst).map_err(|e| format!("保存背景图片失败：{e}"))?;
+
+        let dst_str = dst.to_string_lossy().into_owned();
+        gallery.retain(|p| p != &dst);
+        gallery.push(dst.clone());
+        if gallery.len() > theme::MAX_SKIN_IMAGES {
+            gallery.truncate(theme::MAX_SKIN_IMAGES);
+        }
+        self.cfg.skin_images = gallery
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        self.cfg.skin_file = Some(dst_str);
+        self.cfg.skin = "custom".into();
+        theme::set_skin_gallery(gallery.clone());
+        theme::set_custom_skin_file(Some(dst));
+        theme::set_skin("custom");
+        self.save_cfg();
+        // 清理 skins 目录中未被图库引用的历史残留副本（被占用时忽略失败，不影响新图立即生效）
+        let keep_names: Vec<String> = gallery
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()))
+            .collect();
         if let Ok(rd) = std::fs::read_dir(&skins_dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                    if is_old_skin_copy(name, &keep_name) {
+                    if is_orphan_skin_copy(name, &keep_names) {
                         let _ = std::fs::remove_file(&p);
                     }
                 }
             }
         }
-        let dst = skins_dir.join(format!("custom_bg.{ext}"));
-        if dst.exists() {
-            std::fs::remove_file(&dst).map_err(|e| format!("替换旧图片失败：{e}"))?;
-        }
-        std::fs::rename(&tmp_file, &dst).map_err(|e| format!("保存皮肤图片失败：{e}"))?;
-
-        let dst_str = dst.to_string_lossy().into_owned();
-        self.cfg.skin_file = Some(dst_str.clone());
-        self.cfg.skin = "custom".into();
-        theme::set_custom_skin_file(Some(dst));
-        theme::set_skin("custom");
-        self.save_cfg();
         Ok(())
     }
 
@@ -2250,6 +2426,7 @@ impl App {
                     | Hot::StDataDir
                     | Hot::StSkills
                     | Hot::TrayIcon
+                    | Hot::Glass
                     | Hot::StReloadCfg
                     | Hot::StReloadNotes
                     | Hot::StPickMask
@@ -2273,9 +2450,20 @@ impl App {
                     | Hot::AutoStart
                     | Hot::Theme(_)
                     | Hot::Layout(_)
-                    | Hot::StSkin(_)
+                    | Hot::StAccent(_)
+                    | Hot::StColorChip(_)
+                    | Hot::StSkinPick(_)
                     | Hot::StSkinUpload
-                    | Hot::StSkinLevel(_)
+                    | Hot::StSkinDelete(_)
+                    | Hot::StStyleSlider(_)
+                    | Hot::CpPanel
+                    | Hot::CpSv
+                    | Hot::CpHue
+                    | Hot::CpAlpha
+                    | Hot::CpHex
+                    | Hot::CpAlphaInput
+                    | Hot::CpReset
+                    | Hot::CpDone
                     | Hot::Help
                     | Hot::RepoLink
                     | Hot::UpdateAction
@@ -2572,21 +2760,66 @@ impl App {
 
     /// 把外部修改后的配置应用到运行态（只处理发生变化的字段）。
     fn apply_cfg(&mut self, new: store::SavedConfig) {
+        let mut new = new;
+        // 兼容旧字段：外部只改 `skin_level`（0..4 档位）而没改 `skin_level_pct` 时，以档位为准折算百分比
+        // （深合并会把内存里旧的 `skin_level_pct` 带进来，不这样处理旧字段修改会失效）
+        if new.skin_level != self.cfg.skin_level && new.skin_level_pct == self.cfg.skin_level_pct {
+            if let Some(lv) = new.skin_level {
+                new.skin_level_pct = Some(lv.min(4) * 25);
+            }
+        }
+        normalize_cfg_skin(&mut new);
+        // 外部只改自定义样式项（文字色 / 字号 / 页面透明度 / 卡片透明度）而没显式改 theme 时，
+        // 自动进入「自定义」外观模式并沿用当前明暗基准（与界面里改动自定义项的行为一致）
+        let style_changed = self.cfg.style_colors != new.style_colors
+            || self.cfg.style_text_size != new.style_text_size
+            || self.cfg.style_bg_alpha != new.style_bg_alpha
+            || self.cfg.style_card_alpha != new.style_card_alpha;
+        let auto_custom = style_changed && self.cfg.theme == new.theme && new.theme != "custom";
+        if auto_custom {
+            let base = match new.theme.as_str() {
+                "light" => "light",
+                "dark" => "dark",
+                _ => "system",
+            };
+            new.theme = "custom".into();
+            new.custom_base = Some(base.into());
+        }
         let old = std::mem::replace(&mut self.cfg, new.clone());
         let mut changed = false;
 
-        // 外观
-        if old.theme != new.theme {
-            theme::apply_pref(&new.theme);
-            self.ui.theme = theme::theme_index(&new.theme);
+        // 外观模式（自动 / 浅色 / 深色 / 自定义 + 自定义明暗基准）
+        if old.theme != new.theme || old.custom_base != new.custom_base {
+            let mode = theme::theme_index(&new.theme);
+            let base = theme::theme_index(new.custom_base.as_deref().unwrap_or("system"));
+            theme::apply_appearance(mode, base);
+            self.ui.theme = mode;
             changed = true;
         }
 
-        // 皮肤（预设皮肤 id / 自定义图片路径 / 图片浓度档位）
-        if old.skin != new.skin || old.skin_file != new.skin_file || old.skin_level != new.skin_level {
-            theme::set_skin(&new.skin);
-            theme::set_custom_skin_file(new.skin_file.as_ref().map(std::path::PathBuf::from));
-            zhishi_calendar::ui::set_skin_level(new.skin_level.unwrap_or(2));
+        // 预设颜色 / 自定义文字角色颜色（与外观模式独立）
+        if old.accent_preset != new.accent_preset || old.style_colors != new.style_colors {
+            sync_style_globals(&new);
+            changed = true;
+        }
+
+        // 皮肤（自定义背景图开关 / 图片路径 / 浓度 / 图库列表）
+        if old.skin != new.skin
+            || old.skin_file != new.skin_file
+            || old.skin_level != new.skin_level
+            || old.skin_level_pct != new.skin_level_pct
+            || old.skin_images != new.skin_images
+        {
+            sync_skin_globals(&new);
+            changed = true;
+        }
+
+        // 自定义样式：文字大小 / 页面透明度 / 卡片透明度
+        if old.style_text_size != new.style_text_size
+            || old.style_bg_alpha != new.style_bg_alpha
+            || old.style_card_alpha != new.style_card_alpha
+        {
+            sync_style_globals(&new);
             changed = true;
         }
 
@@ -2684,8 +2917,22 @@ impl App {
             changed = true;
         }
 
+        // 液态玻璃特效开关（全局同步：主面板 / 设置 / 记事窗口 / 提醒弹窗）
+        if old.glass != new.glass {
+            self.ui.glass = new.glass;
+            zhishi_calendar::ui::set_glass_enabled(new.glass);
+            if let Some(st) = &mut self.ui.settings {
+                st.glass = new.glass;
+            }
+            changed = true;
+        }
+
         if changed {
             wake_ui();
+        }
+        // 自动进入自定义模式时把 theme / custom_base 写回磁盘，保证 AI 下次读取到一致状态
+        if auto_custom {
+            self.save_cfg();
         }
     }
 
@@ -2708,6 +2955,7 @@ impl App {
             if let Some(st) = &mut self.ui.settings {
                 st.auto_start = self.ui.auto_start;
                 st.tray_icon = self.ui.tray_icon;
+                st.glass = self.ui.glass;
                 st.ev_on = self.ui.events_on;
                 st.chime = self.ui.chime.clone();
             }
@@ -2846,6 +3094,16 @@ impl App {
                         st.tray_icon = v;
                     }
                 }
+                Act::SetGlass(v) => {
+                    self.cfg.glass = v;
+                    self.save_cfg();
+                    self.ui.glass = v;
+                    zhishi_calendar::ui::set_glass_enabled(v);
+                    if let Some(st) = &mut self.ui.settings {
+                        st.glass = v;
+                    }
+                    wake_ui();
+                }
                 Act::ReloadCfg => self.reload_external(true, false),
                 Act::ReloadNotes => self.reload_external(false, true),
                 Act::SetAutoStart(v) => {
@@ -2854,10 +3112,25 @@ impl App {
                     store::set_auto_start(v);
                 }
                 Act::SetTheme(i) => {
-                    self.ui.theme = i;
+                    let i = i.min(theme::APP_CUSTOM);
+                    let base = if i == theme::APP_CUSTOM {
+                        if self.cfg.theme == "custom" {
+                            theme::theme_index(self.cfg.custom_base.as_deref().unwrap_or("system"))
+                        } else {
+                            theme::theme_index(&self.cfg.theme)
+                        }
+                    } else {
+                        i
+                    };
+                    if i == theme::APP_CUSTOM {
+                        // 进入自定义：沿用切换前的明暗基准（自动→跟随系统 / 浅色 / 深色）
+                        self.cfg.custom_base = Some(theme::theme_pref(base).to_string());
+                    }
                     self.cfg.theme = theme::theme_pref(i).to_string();
+                    theme::apply_appearance(i, base);
+                    self.ui.theme = i;
                     self.save_cfg();
-                    theme::apply_pref(&self.cfg.theme);
+                    wake_ui();
                 }
                 Act::SetLayout(i) => {
                     self.cfg.layout = store::layout_pref(i).to_string();
@@ -2933,33 +3206,110 @@ impl App {
                 Act::ChimePickFile => {
                     self.pending_audio_pick = true;
                 }
+                Act::SetAccentPreset(i) => {
+                    let idx = (i as usize).min(theme::SKIN_PRESETS.len() - 1);
+                    let id = theme::SKIN_PRESETS[idx].0;
+                    self.cfg.accent_preset = Some(id.to_string());
+                    // 选择预设颜色会清除自定义「强调文字」覆盖（不改外观模式）
+                    self.cfg.style_colors.remove(theme::ROLE_IDS[theme::ROLE_ACCENT]);
+                    theme::set_accent_preset(id);
+                    theme::set_role_color(theme::ROLE_ACCENT, None);
+                    self.save_cfg();
+                    wake_ui();
+                }
                 Act::SetSkin(i) => {
                     self.ui.skin_err = None;
-                    if i == 5 {
-                        // 第 6 张「自定义图片」色卡：已有图片则直接启用；未上传过则引导上传
-                        let has_file = self.cfg.skin_file.as_ref().map(|f| std::path::Path::new(f).is_file()).unwrap_or(false);
-                        if has_file {
-                            self.cfg.skin = "custom".into();
-                            theme::set_skin("custom");
-                            self.save_cfg();
-                        } else {
-                            self.pending_skin_pick = true;
-                        }
-                    } else {
-                        let id = theme::SKIN_PRESETS[(i as usize).min(4)].0;
-                        self.cfg.skin = id.to_string();
-                        theme::set_skin(id);
+                    let gallery = effective_skin_gallery(&self.cfg);
+                    if let Some(p) = gallery.get(i as usize).cloned() {
+                        let ps = p.to_string_lossy().into_owned();
+                        self.cfg.skin_file = Some(ps);
+                        self.cfg.skin = "custom".into();
+                        theme::set_skin_gallery(gallery);
+                        theme::set_custom_skin_file(Some(p));
+                        theme::set_skin("custom");
                         self.save_cfg();
                     }
+                    wake_ui();
                 }
                 Act::SkinPickFile => {
                     self.pending_skin_pick = true;
                 }
-                Act::SetSkinLevel(lv) => {
-                    let v = lv.min(4);
-                    self.cfg.skin_level = Some(v);
-                    zhishi_calendar::ui::set_skin_level(v);
+                Act::DeleteSkinImage(i) => {
+                    let gallery = effective_skin_gallery(&self.cfg);
+                    if let Some(p) = gallery.get(i as usize).cloned() {
+                        let ps = p.to_string_lossy().into_owned();
+                        let remaining: Vec<std::path::PathBuf> =
+                            gallery.into_iter().filter(|x| x != &p).collect();
+                        // 删除的是当前正在使用的图片：回退为纯色 / 预设底（避免引用已删除文件）
+                        if self.cfg.skin_file.as_deref() == Some(ps.as_str()) {
+                            self.cfg.skin = "default".into();
+                            self.cfg.skin_file = None;
+                            theme::set_custom_skin_file(None);
+                            theme::set_skin("default");
+                        }
+                        self.cfg.skin_images = remaining
+                            .iter()
+                            .map(|x| x.to_string_lossy().into_owned())
+                            .collect();
+                        theme::set_skin_gallery(remaining);
+                        // 释放缩略图 / 背景位图缓存中可能仍持有的文件句柄，再删除磁盘副本；
+                        // 若仍被上一帧合成器占用则入延迟队列，由守卫定时器清缓存后重试删除
+                        zhishi_calendar::ui::clear_skin_bitmap_cache();
+                        if std::fs::remove_file(&p).is_err() && p.exists() {
+                            self.pending_skin_deletes.push((p.clone(), 0));
+                        }
+                        self.ui.skin_err = None;
+                        self.save_cfg();
+                        wake_ui();
+                    }
+                }
+                Act::SetSkinLevelPct(pct) => {
+                    let p = pct.min(100);
+                    self.cfg.skin_level_pct = Some(p);
+                    self.cfg.skin_level = Some(((p as f32 / 25.0).round() as u8).min(4));
+                    zhishi_calendar::ui::set_skin_level_pct(p);
                     self.save_cfg();
+                    wake_ui();
+                }
+                Act::SetRoleColor { role, color } => {
+                    let r = (role as usize).min(theme::ROLE_COUNT - 1);
+                    match color {
+                        Some(c) => {
+                            theme::set_role_color(r, Some(c));
+                            self.cfg.style_colors.insert(theme::ROLE_IDS[r].to_string(), c.to_hex8());
+                        }
+                        None => {
+                            theme::set_role_color(r, None);
+                            self.cfg.style_colors.remove(theme::ROLE_IDS[r]);
+                        }
+                    }
+                    self.sync_custom_mode();
+                    self.save_cfg();
+                    wake_ui();
+                }
+                Act::SetStyleTextSize(pct) => {
+                    let p = pct.clamp(90, 115);
+                    self.cfg.style_text_size = Some(p);
+                    theme::set_style_text_size(p);
+                    self.sync_custom_mode();
+                    self.save_cfg();
+                    wake_ui();
+                }
+                Act::SetStyleBgAlpha(pct) => {
+                    let p = pct.min(100);
+                    self.cfg.style_bg_alpha = Some(p);
+                    theme::set_style_bg_alpha(p);
+                    self.sync_custom_mode();
+                    self.save_cfg();
+                    wake_ui();
+                }
+                Act::SetStyleCardAlpha(pct) => {
+                    let p = pct.min(100);
+                    self.cfg.style_card_alpha = Some(p);
+                    theme::set_style_card_alpha(p);
+                    self.sync_custom_mode();
+                    self.save_cfg();
+                    wake_ui();
                 }
             }
         }
@@ -3926,10 +4276,24 @@ fn maybe_dump_state(a: &App) {
     let today_badge = st.ev_counts.get(&zhishi_calendar::ui::day_key(st.today)).copied().unwrap_or(0);
     let settings_tab = st.settings.as_ref().map(|s| match s.tab {
         zhishi_calendar::ui_settings::StTab::General => "general",
-        zhishi_calendar::ui_settings::StTab::Skin => "skin",
+        zhishi_calendar::ui_settings::StTab::Appearance => "appearance",
         zhishi_calendar::ui_settings::StTab::Features => "features",
         zhishi_calendar::ui_settings::StTab::About => "about",
     });
+    let mut style_colors = serde_json::Map::new();
+    for (i, id) in zhishi_calendar::theme::ROLE_IDS.iter().enumerate() {
+        if let Some(c) = zhishi_calendar::theme::role_color(i) {
+            style_colors.insert((*id).to_string(), serde_json::Value::String(c.to_hex8()));
+        }
+    }
+    let (cp_role, cp_focus, cp_open) = match &st.cp {
+        Some(cp) => (
+            Some(zhishi_calendar::theme::ROLE_IDS[(cp.role as usize).min(zhishi_calendar::theme::ROLE_COUNT - 1)].to_string()),
+            cp.focus,
+            true,
+        ),
+        None => (None, 0, false),
+    };
     let v = serde_json::json!({
         "hwnd": a.hwnd as usize,
         "ev_hwnd": a.ev_hwnd as usize,
@@ -3940,11 +4304,29 @@ fn maybe_dump_state(a: &App) {
         "panel_h": a.panel_h,
         "landscape": st.landscape,
         "dark": zhishi_calendar::theme::is_dark(),
+        "app_mode": zhishi_calendar::theme::app_mode_str(),
+        "custom_base": zhishi_calendar::theme::theme_pref(zhishi_calendar::theme::custom_base()),
+        "custom_on": zhishi_calendar::theme::custom_on(),
+        "custom_items": zhishi_calendar::theme::custom_item_count(),
+        "accent_preset": zhishi_calendar::theme::accent_preset_id(),
         "skin": zhishi_calendar::theme::skin_id(),
         "skin_level": zhishi_calendar::ui::skin_level(),
+        "skin_level_pct": zhishi_calendar::ui::skin_level_pct(),
         "skin_file": a.cfg.skin_file,
+        "skin_images": a.cfg.skin_images,
         "skin_err": a.ui.skin_err,
         "tray_icon": st.tray_icon,
+        "glass": st.glass,
+        "style_colors": style_colors,
+        "style_text_size": zhishi_calendar::theme::style_text_size(),
+        "style_bg_alpha": zhishi_calendar::theme::style_bg_alpha(),
+        "style_card_alpha": zhishi_calendar::theme::style_card_alpha(),
+        "eff_text_size": zhishi_calendar::theme::eff_text_size(),
+        "eff_page_alpha": zhishi_calendar::theme::eff_page_alpha(),
+        "eff_card_alpha": zhishi_calendar::theme::eff_card_alpha(),
+        "cp_open": cp_open,
+        "cp_role": cp_role,
+        "cp_focus": cp_focus,
         "auto_start": st.auto_start,
         "events_on": st.events_on,
         "ev_count": st.ev_count,
@@ -4258,6 +4640,18 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
                     return None;
                 }
                 if let Ok(mut a) = app.try_borrow_mut() {
+                    // 延迟重试删除皮肤图片副本：先清位图缓存释放句柄，再尝试删除，最多重试 ~3 秒
+                    if !a.pending_skin_deletes.is_empty() {
+                        zhishi_calendar::ui::clear_skin_bitmap_cache();
+                        a.pending_skin_deletes.retain_mut(|(path, tries)| {
+                            if !path.exists() || std::fs::remove_file(&*path).is_ok() {
+                                false
+                            } else {
+                                *tries += 1;
+                                *tries < 50
+                            }
+                        });
+                    }
                     if a.visible && !a.dragging {
                         let hwnd = a.hwnd;
                         let mut pt = Point::default();
@@ -4412,8 +4806,11 @@ fn run() -> windows_canvas::Result<()> {
     let mut ui = Ui::new(today, hms);
     let mut cfg = store::load();
     cfg.chime.normalize();
+    normalize_cfg_skin(&mut cfg);
     ui.chime = cfg.chime.clone();
     ui.tray_icon = cfg.tray_icon.unwrap_or(true);
+    ui.glass = cfg.glass;
+    zhishi_calendar::ui::set_glass_enabled(cfg.glass);
     ui.default_time = cfg.default_time.clone().unwrap_or_else(|| "09:00".into());
     // 布局：自动=屏幕可用高度不足时使用左右布局；竖版 / 左右 按用户偏好
     ui.layout = store::layout_index(&cfg.layout);
@@ -4433,11 +4830,13 @@ fn run() -> windows_canvas::Result<()> {
         store::set_auto_start(auto_start);
     }
     ui.auto_start = auto_start;
-    theme::apply_pref(&cfg.theme);
-    ui.theme = theme::theme_index(&cfg.theme);
-    theme::set_skin(&cfg.skin);
-    theme::set_custom_skin_file(cfg.skin_file.as_ref().map(std::path::PathBuf::from));
-    zhishi_calendar::ui::set_skin_level(cfg.skin_level.unwrap_or(2));
+    normalize_cfg_skin(&mut cfg);
+    let mode = theme::theme_index(&cfg.theme);
+    let base = theme::theme_index(cfg.custom_base.as_deref().unwrap_or("system"));
+    theme::apply_appearance(mode, base);
+    ui.theme = mode;
+    sync_skin_globals(&cfg);
+    sync_style_globals(&cfg);
     if mock_mode {
         // 验收/调试：用内置模拟数据展示完整天气 UI
         ui.wx = WxView::Ok(zhishi_calendar::wx::mock());
@@ -4520,6 +4919,7 @@ fn run() -> windows_canvas::Result<()> {
         last_tick_min: None,
         pending_audio_pick: false,
         pending_skin_pick: false,
+        pending_skin_deletes: Vec::new(),
         ev_tip_key: None,
         quitting: false,
         update_zip: None,
@@ -4908,12 +5308,10 @@ fn run() -> windows_canvas::Result<()> {
             if now - a.last_clock_check >= 3.0 {
                 a.ensure_clock(now);
             }
-            // 跟随系统外观：每 2 秒检查一次系统深浅色
-            if a.ui.theme == 0 && a.last_theme_check.is_none_or(|t| t.elapsed().as_secs() >= 2) {
+            // 跟随系统外观（自动模式，或自定义模式以自动为明暗基准）：每 2 秒检查一次系统深浅色
+            if theme::follows_system() && a.last_theme_check.is_none_or(|t| t.elapsed().as_secs() >= 2) {
                 a.last_theme_check = Some(Instant::now());
-                let dark = store::system_dark_theme();
-                if dark != theme::is_dark() {
-                    theme::set_dark(dark);
+                if theme::refresh_system_dark() {
                     need_paint = true;
                 }
             }
@@ -5092,18 +5490,183 @@ fn main() {
 }
 
 
-/// 判断 skins 目录下的文件是否为「应清理的旧皮肤副本」：仅限图片扩展名且非当前保留文件名。
-fn is_old_skin_copy(name: &str, keep_name: &str) -> bool {
-    if name == keep_name || !name.starts_with("custom_bg.") {
+/// 配置里的浓度百分比（新字段优先；旧字段 0..4 折算成 0/25/50/75/100）。
+fn effective_skin_pct(cfg: &store::SavedConfig) -> u8 {
+    cfg.skin_level_pct
+        .unwrap_or_else(|| cfg.skin_level.unwrap_or(2).min(4) * 25)
+        .min(100)
+}
+
+/// 规范化皮肤相关配置（加载 / 外部重载时调用）：
+/// - `skin_images` 去重、仅保留存在的文件、最多 6 张，并把当前 `skin_file` 纳入
+/// - custom 皮肤缺图时回退图库第一张或经典皮肤
+/// - `skin_level_pct` 与 `skin_level` 双向同步
+fn normalize_cfg_skin(cfg: &mut store::SavedConfig) {
+    // 外观模式旧值兼容
+    if cfg.theme.is_empty() || cfg.theme == "auto" {
+        cfg.theme = "system".into();
+    }
+    // 旧版「主题皮肤」预设名迁移为预设颜色（skin 只保留 default/custom）：
+    // 仅当配置里还没有 accent_preset 时才用旧 skin 补上，避免残留旧值覆盖新写入的预设
+    if cfg.skin != "custom" && cfg.skin != "default" {
+        let old = std::mem::take(&mut cfg.skin);
+        if cfg.accent_preset.as_deref().is_none_or(|s| s.is_empty())
+            && theme::SKIN_PRESETS.iter().any(|(k, _)| *k == old)
+        {
+            cfg.accent_preset = Some(old);
+        }
+        cfg.skin = "default".into();
+    }
+    if cfg.accent_preset.as_deref().is_none_or(|s| s.is_empty()) {
+        cfg.accent_preset = Some("default".into());
+    }
+    let mut gallery: Vec<String> = Vec::new();
+    let push = |g: &mut Vec<String>, p: &str| {
+        if !p.is_empty()
+            && std::path::Path::new(p).is_file()
+            && !g.iter().any(|x| x == p)
+            && g.len() < theme::MAX_SKIN_IMAGES
+        {
+            g.push(p.to_string());
+        }
+    };
+    // 保持图库原有顺序；当前背景图不在图库时才纳入首位（已满则顶掉末位）
+    for f in &cfg.skin_images {
+        push(&mut gallery, f);
+    }
+    if let Some(f) = &cfg.skin_file {
+        if !f.is_empty() && std::path::Path::new(f).is_file() && !gallery.iter().any(|x| x == f) {
+            // 当前背景图不在图库里时纳入首位（已满则顶掉末位）；已存在时不重排，保持图库顺序稳定
+            if gallery.len() >= theme::MAX_SKIN_IMAGES {
+                gallery.pop();
+            }
+            gallery.insert(0, f.to_string());
+        }
+    }
+    cfg.skin_images = gallery;
+    if cfg.skin == "custom" {
+        let valid = cfg
+            .skin_file
+            .as_deref()
+            .is_some_and(|f| std::path::Path::new(f).is_file());
+        if !valid {
+            if let Some(first) = cfg.skin_images.first().cloned() {
+                cfg.skin_file = Some(first);
+            } else {
+                cfg.skin = "default".into();
+                cfg.skin_file = None;
+            }
+        }
+    }
+    let pct = effective_skin_pct(cfg);
+    cfg.skin_level_pct = Some(pct);
+    cfg.skin_level = Some(((pct as f32 / 25.0).round() as u8).min(4));
+}
+
+/// 有效皮肤图库（去重、仅保留存在的文件，最多 6 张；保持 `skin_images` 顺序，
+/// 当前 `skin_file` 不在图库时纳入首位；图库顺序稳定，不因切换当前背景而重排）。
+fn effective_skin_gallery(cfg: &store::SavedConfig) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    let mut push = |p: &str| {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_file() && !out.contains(&pb) && out.len() < theme::MAX_SKIN_IMAGES {
+            out.push(pb);
+        }
+    };
+    for f in &cfg.skin_images {
+        push(f);
+    }
+    if let Some(f) = &cfg.skin_file {
+        let pb = std::path::PathBuf::from(f);
+        if pb.is_file() && !out.contains(&pb) {
+            if out.len() >= theme::MAX_SKIN_IMAGES {
+                out.pop();
+            }
+            out.insert(0, pb);
+        }
+    }
+    out
+}
+
+/// 把配置中的「预设颜色 + 自定义样式」（角色文字颜色 / 文字大小 / 页面与卡片透明度）同步到主题/渲染全局。
+fn sync_style_globals(cfg: &store::SavedConfig) {
+    theme::set_accent_preset(cfg.accent_preset.as_deref().unwrap_or("default"));
+    for (i, id) in theme::ROLE_IDS.iter().enumerate() {
+        let c = cfg.style_colors.get(*id).and_then(|s| theme::RoleColor::parse(s));
+        theme::set_role_color(i, c);
+    }
+    theme::set_style_text_size(cfg.style_text_size.unwrap_or(100));
+    theme::set_style_bg_alpha(cfg.style_bg_alpha.unwrap_or(100));
+    theme::set_style_card_alpha(cfg.style_card_alpha.unwrap_or(100));
+}
+
+/// 把配置中的自定义背景图设置同步到主题/渲染全局（开关、当前图片、图库、浓度百分比）。
+fn sync_skin_globals(cfg: &store::SavedConfig) {
+    // 仅当 skin == "custom" 且图片存在时启用背景图；预设颜色由 accent_preset 独立控制
+    let use_bg = cfg.skin == "custom"
+        && cfg.skin_file.as_deref().is_some_and(|f| std::path::Path::new(f).is_file());
+    theme::set_skin(if use_bg { "custom" } else { "default" });
+    theme::set_custom_skin_file(cfg.skin_file.as_ref().map(std::path::PathBuf::from));
+    theme::set_skin_gallery(effective_skin_gallery(cfg));
+    zhishi_calendar::ui::set_skin_level_pct(effective_skin_pct(cfg));
+}
+
+/// 上传皮肤图片时生成的全新独立文件名：`custom_bg_<毫秒时间戳>_<进程内序号>.<ext>`。
+/// 每次上传都换新名字，避免覆盖/删除正在被位图缓存占用的旧文件。
+fn new_skin_file_name(ext: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("custom_bg_{ms}_{n}.{ext}")
+}
+
+/// 判断 skins 目录下的文件是否为「可清理的孤儿皮肤副本」：
+/// 命名为旧版 `custom_bg.<ext>`、图库命名的 `custom_bg_<ts>_<n>.<ext>` 或残留 `.part` 临时文件，
+/// 且其文件名不在当前图库保留列表中。图库中已选用的图片永远不会被删除。
+fn is_orphan_skin_copy(name: &str, keep_names: &[String]) -> bool {
+    if keep_names.iter().any(|k| k == name) {
         return false;
     }
-    let suffix = name.trim_start_matches("custom_bg.").to_ascii_lowercase();
-    matches!(suffix.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "tif" | "tiff")
+    let digits_pair = |stem: &str| -> bool {
+        let mut it = stem.split('_');
+        let a = it.next().unwrap_or("");
+        let b = it.next().unwrap_or("");
+        it.next().is_none()
+            && !a.is_empty()
+            && !b.is_empty()
+            && a.chars().all(|c| c.is_ascii_digit())
+            && b.chars().all(|c| c.is_ascii_digit())
+    };
+    if let Some(_stem) = name.strip_suffix(".part") {
+        // 临时文件在成功重命名前不会被引用清理，交由下次上传 / 重启兜底，这里不主动删除
+        return false;
+    }
+    if !name.starts_with("custom_bg") {
+        return false;
+    }
+    let Some(ext) = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()) else {
+        return false;
+    };
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "tif" | "tiff") {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("custom_bg_") {
+        let Some(stem) = rest.rsplit_once('.').map(|(s, _)| s) else {
+            return false;
+        };
+        digits_pair(stem)
+    } else {
+        true
+    }
 }
 
 #[cfg(test)]
 mod skin_modal_tests {
-    use super::{can_auto_hide_panel, is_old_skin_copy};
+    use super::{can_auto_hide_panel, is_orphan_skin_copy, new_skin_file_name};
 
     #[test]
     fn modal_file_dialog_blocks_auto_hide() {
@@ -5114,14 +5677,70 @@ mod skin_modal_tests {
     }
 
     #[test]
-    fn old_skin_cleanup_never_deletes_part_or_current() {
-        // 上传 custom_bg.png 时：临时文件 custom_bg.part 与保留目标 custom_bg.png 都必须存活
-        assert!(!is_old_skin_copy("custom_bg.part", "custom_bg.png"));
-        assert!(!is_old_skin_copy("custom_bg.png", "custom_bg.png"));
-        // 旧的 jpg 副本应被清理；其它用户文件不受影响
-        assert!(is_old_skin_copy("custom_bg.jpg", "custom_bg.png"));
-        assert!(is_old_skin_copy("custom_bg.jpeg", "custom_bg.png"));
-        assert!(!is_old_skin_copy("custom_bg.txt", "custom_bg.png"));
-        assert!(!is_old_skin_copy("other.png", "custom_bg.png"));
+    fn gallery_images_are_never_treated_as_orphans() {
+        let keep = vec![
+            "custom_bg.png".to_string(),
+            "custom_bg_1700000000000_0.png".to_string(),
+        ];
+        // 图库中正在使用的图片必须保留
+        assert!(!is_orphan_skin_copy("custom_bg.png", &keep));
+        assert!(!is_orphan_skin_copy("custom_bg_1700000000000_0.png", &keep));
+        // 未引用的旧副本 / 其它格式副本可清理
+        assert!(is_orphan_skin_copy("custom_bg.jpg", &keep));
+        assert!(is_orphan_skin_copy("custom_bg_1700000000001_1.jpg", &keep));
+        // 临时文件、异常命名、用户其它文件不动
+        assert!(!is_orphan_skin_copy("custom_bg_1700000000000_0.png.part", &keep));
+        assert!(!is_orphan_skin_copy("custom_bg_abc_def.png", &keep));
+        assert!(!is_orphan_skin_copy("custom_bg_123.png", &keep));
+        assert!(!is_orphan_skin_copy("custom_bg.txt", &keep));
+        assert!(!is_orphan_skin_copy("other.png", &keep));
+    }
+
+    #[test]
+    fn new_skin_names_are_unique_across_uploads() {
+        // 每次上传生成的名字互不相同（即使同一毫秒内调用，也由序号区分）
+        let a = new_skin_file_name("png");
+        let b = new_skin_file_name("png");
+        assert_ne!(a, b);
+        assert!(a.starts_with("custom_bg_") && a.ends_with(".png"));
+        assert!(b.starts_with("custom_bg_") && b.ends_with(".png"));
+    }
+
+    #[test]
+    fn replaced_skin_file_never_blocks_new_upload() {
+        // 模拟场景：旧图正在被占用（Windows 上无法删除），换图仍应成功并立即切换指向新文件
+        let dir = std::env::temp_dir().join(format!("zhishi_skin_swap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("custom_bg.png");
+        std::fs::write(&old, b"old-image-bytes").unwrap();
+        // Windows 文件共享句柄模拟「另一个程序正在使用此文件」
+        use std::os::windows::fs::OpenOptionsExt;
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1) // FILE_SHARE_READ only：阻止删除/重命名
+            .open(&old)
+            .unwrap();
+        assert!(std::fs::remove_file(&old).is_err(), "旧文件占用时删除应失败（验证前提成立）");
+
+        // 新流程图：先写新名 -> rename 不涉及旧文件 -> 清理未引用旧文件失败被忽略
+        let keep = new_skin_file_name("png");
+        let tmp = dir.join(format!("{keep}.part"));
+        std::fs::write(&tmp, b"new-image-bytes").unwrap();
+        let dst = dir.join(&keep);
+        std::fs::rename(&tmp, &dst).unwrap();
+        let keep_names = vec![keep.clone()];
+        for ent in std::fs::read_dir(&dir).unwrap().flatten() {
+            if let Some(name) = ent.file_name().to_str() {
+                if is_orphan_skin_copy(name, &keep_names) {
+                    let _ = std::fs::remove_file(ent.path()); // 占用失败也无所谓
+                }
+            }
+        }
+        assert!(dst.is_file(), "新图片必须保存成功");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new-image-bytes");
+        assert!(old.is_file(), "被占用的旧文件保留原样，不阻断换图");
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
