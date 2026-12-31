@@ -1675,12 +1675,30 @@ def run_suite(report_path: Path, keep: bool = False) -> dict:
     return report
 
 
+def _gh_escape(s: str) -> str:
+    return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def emit_ci_annotations(rep: dict) -> None:
+    """GitHub Actions 运行时把失败用例与堆栈写成 ::error 注解（check-run annotations 匿名可查，便于定位 CI 专属失败）。"""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    for c in rep.get("cases", []):
+        if c.get("status") != "failed":
+            continue
+        detail = (c.get("detail") or "").strip()
+        if len(detail) > 4000:
+            detail = detail[:1600] + "\n…\n" + detail[-2000:]
+        print(f"::error title=E2E failed: {_gh_escape(str(c.get('name', '')))}::{_gh_escape(detail)}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="知时日历真实进程与鼠标键盘 E2E 测试")
     ap.add_argument("--report", default=str(ROOT / "dist" / "e2e-report.json"), help="E2E 报告 JSON 输出路径")
     ap.add_argument("--keep", action="store_true", help="失败/结束后保留临时沙盒目录便于排查")
     args = ap.parse_args()
     rep = run_suite(Path(args.report).resolve(), keep=args.keep)
+    emit_ci_annotations(rep)
     sys.exit(0 if rep["status"] == "passed" else 1)
 
 
