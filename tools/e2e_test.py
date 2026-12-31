@@ -416,6 +416,14 @@ class CalendarInstance:
                 return h
         return None
 
+    def _wake_main(self) -> None:
+        """通过 ZhishiCalendarShow 广播唤醒主面板（走完整 show_panel 逻辑，而非绕过模型直接 ShowWindow）。"""
+        broadcast_named_msg("ZhishiCalendarShow")
+        self.wait_until(
+            lambda st: st.get("visible") and user32.IsWindowVisible(int(st.get("hwnd") or 0)),
+            timeout=5.0, desc="唤醒主面板并可见",
+        )
+
     def click_hot(self, name: str, scope: str = "main", rel: tuple[float, float] | None = None) -> None:
         """真实鼠标点击指定热区；主面板若因记事窗抢焦自动收起则先按用户习惯唤醒主面板，再滚动至可见位置。"""
         if scope == "main":
@@ -423,19 +431,16 @@ class CalendarInstance:
             if name == "SettingsBtn" and s0.get("settings_open") and s0.get("visible") and self.find_hot("StTab(Features)", s0):
                 return  # 设置页已经处于打开可见状态
             if not s0.get("visible") or not user32.IsWindowVisible(int(s0.get("hwnd") or 0)):
-                # 模拟真实用户点任务栏时钟弹出日历面板（走完整 show_panel 逻辑，而非绕过模型直接 ShowWindow）
-                broadcast_named_msg("ZhishiCalendarShow")
-                self.wait_until(
-                    lambda st: st.get("visible") and user32.IsWindowVisible(int(st.get("hwnd") or 0)),
-                    timeout=5.0, desc="唤醒主面板并可见",
-                )
+                # 模拟真实用户点任务栏时钟弹出日历面板
+                self._wake_main()
             # 热区随帧末重绘生成，先等待目标热区在最新快照中出现再点击
             try:
                 s = self.wait_until(lambda st: self.find_hot(name, st) is not None, timeout=4.0, desc=f"热区 {name} 出现")
             except AssertionError:
                 s_now = self.snapshot()
                 raise AssertionError(f"[{self.label}] 未找到热区 {name}，当前 hots={[x['name'] for x in s_now.get('hots', [])][:40]}")
-            # 若需要滚动设置页，先尝试滚到可视位置
+            # 若需要滚动设置页，先尝试滚到可视位置；固定头部热区（关闭/标签页）不随内容滚动，滚轮无效即停
+            last_yc: float | None = None
             for _ in range(24):
                 s = self.snapshot()
                 h = self.find_hot(name, s)
@@ -449,6 +454,9 @@ class CalendarInstance:
                 yc = h["y"] + h["h"] / 2
                 if 112.0 <= yc <= ph - 24.0:
                     break
+                if last_yc is not None and abs(yc - last_yc) < 0.05:
+                    break  # 滚轮未改变目标位置（固定头部或已滚到极限），不必再滚
+                last_yc = yc
                 # 目标偏下则向下滚（delta=-120），偏上则向上滚
                 delta = -120 if yc > ph - 24.0 else 120
                 wp = (delta & 0xFFFF) << 16
@@ -462,6 +470,42 @@ class CalendarInstance:
         h = self.find_hot(name, s)
         assert h is not None, f"热区不存在: {name}"
         assert hwnd and user32.IsWindow(hwnd), f"窗口句柄无效: {hwnd}"
+        if NATIVE_INPUT:
+            # 真实鼠标点击走系统命中测试：主面板若在定位/置顶期间因外部抢焦被「失焦/点面板外自动收起」隐藏，
+            # 点击会落到桌面上。按下前重新核验面板可见（被收起则先唤醒再重新定位），最多重试 3 次。
+            for attempt in range(3):
+                if scope == "main":
+                    s = self.snapshot()
+                    hwnd = int(s["hwnd"])
+                    if not s.get("visible") or not user32.IsWindowVisible(hwnd):
+                        self._wake_main()
+                        continue
+                    h = self.find_hot(name, s)
+                    if h is None:
+                        s = self.wait_until(lambda st: self.find_hot(name, st) is not None, timeout=4.0, desc=f"热区 {name} 出现")
+                        h = self.find_hot(name, s)
+                rc = wintypes.RECT()
+                user32.GetClientRect(hwnd, ctypes.byref(rc))
+                cw = max(1, rc.right - rc.left)
+                panel_w = s.get("panel_w") or 372.0
+                scale = (cw / panel_w) if scope == "main" else float(s.get("ev_scale") or 1.0)
+                fx, fy = rel if rel is not None else (0.5, 0.5)
+                px = int((h["x"] + h["w"] * fx) * scale)
+                py = int((h["y"] + h["h"] * fy) * scale)
+                pt = wintypes.POINT(px, py)
+                user32.ClientToScreen(hwnd, ctypes.byref(pt))
+                # 确保目标窗口置顶到最前，避免真实鼠标点击被其它窗口遮挡（窗口本身须已由业务 show 流程正常显示）
+                user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+                user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002)  # HWND_TOPMOST, NOMOVE|NOSIZE
+                user32.SetForegroundWindow(hwnd)
+                user32.BringWindowToTop(hwnd)
+                time.sleep(0.02)
+                if scope == "main" and not self.snapshot().get("visible"):
+                    continue  # 置顶等待期间被外部抢焦收起：重新唤醒后再点
+                real_click_screen(pt.x, pt.y, times=1)
+                return
+            raise AssertionError(f"[{self.label}] 主面板反复被收起，无法点击热区 {name}")
+        # 窗口消息级输入：完整走 WndProc -> lp_xy -> ui.mouse_down / mouse_up -> hit-test -> Act
         rc = wintypes.RECT()
         user32.GetClientRect(hwnd, ctypes.byref(rc))
         cw = max(1, rc.right - rc.left)
@@ -470,24 +514,12 @@ class CalendarInstance:
         fx, fy = rel if rel is not None else (0.5, 0.5)
         px = int((h["x"] + h["w"] * fx) * scale)
         py = int((h["y"] + h["h"] * fy) * scale)
-        if NATIVE_INPUT:
-            pt = wintypes.POINT(px, py)
-            user32.ClientToScreen(hwnd, ctypes.byref(pt))
-            # 确保目标窗口置顶到最前，避免真实鼠标点击被其它窗口遮挡（窗口本身须已由业务 show 流程正常显示）
-            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
-            user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002)  # HWND_TOPMOST, NOMOVE|NOSIZE
-            user32.SetForegroundWindow(hwnd)
-            user32.BringWindowToTop(hwnd)
-            time.sleep(0.06)
-            real_click_screen(pt.x, pt.y, times=1)
-        else:
-            # 窗口消息级输入：完整走 WndProc -> lp_xy -> ui.mouse_down / mouse_up -> hit-test -> Act
-            lp = (px & 0xFFFF) | ((py & 0xFFFF) << 16)
-            user32.PostMessageW(hwnd, 0x0200, 0, lp)  # WM_MOUSEMOVE
-            time.sleep(0.02)
-            user32.PostMessageW(hwnd, 0x0201, 1, lp)  # WM_LBUTTONDOWN
-            time.sleep(0.035)
-            user32.PostMessageW(hwnd, 0x0202, 0, lp)  # WM_LBUTTONUP
+        lp = (px & 0xFFFF) | ((py & 0xFFFF) << 16)
+        user32.PostMessageW(hwnd, 0x0200, 0, lp)  # WM_MOUSEMOVE
+        time.sleep(0.02)
+        user32.PostMessageW(hwnd, 0x0201, 1, lp)  # WM_LBUTTONDOWN
+        time.sleep(0.035)
+        user32.PostMessageW(hwnd, 0x0202, 0, lp)  # WM_LBUTTONUP
 
     def drag_hot(self, name: str, fx0: float, fx1: float, scope: str = "main") -> None:
         """真实鼠标拖拽热区（用于浓度滑块）：从热区宽度比例 fx0 按下，分步移动到 fx1 后松开。"""

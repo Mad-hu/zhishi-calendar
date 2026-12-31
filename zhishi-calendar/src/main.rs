@@ -35,6 +35,8 @@ const WM_APP_NET: u32 = 0x8002;
 static APP_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 单实例唤醒消息（避免在消息回调里借用 App 状态）。
 static SHOW_MSG: AtomicU32 = AtomicU32::new(0);
+/// 资源管理器（Explorer）重启后广播的 `TaskbarCreated` 消息：收到后重新注册托盘图标。
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 /// 任务栏时钟点击后通知主窗口切换面板显隐（由时钟 DLL 发送）。
 const TOGGLE_MSG: u32 = 0x8006;
 /// 任务栏时钟右键后通知主窗口弹出菜单（由时钟 DLL 发送）。
@@ -437,6 +439,7 @@ fn load_tray_icon() -> *mut c_void {
 }
 
 fn add_tray_icon(hwnd: *mut c_void) {
+    // 每次注册都重新载入图标：Explorer 重启后旧托盘注册已失效，必须以新的 NIM_ADD 重新注册
     let hicon = load_tray_icon();
     let mut nid: NotifyIconData = unsafe { std::mem::zeroed() };
     nid.cb_size = std::mem::size_of::<NotifyIconData>() as u32;
@@ -448,8 +451,13 @@ fn add_tray_icon(hwnd: *mut c_void) {
     set_tip(&mut nid.sz_tip, concat!("知时日历 v", env!("CARGO_PKG_VERSION")));
     unsafe {
         // 图标已存在（如重复同步）时 NIM_ADD 会失败，退回 NIM_MODIFY 确保状态与提示同步
-        if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
-            Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+        let mut ok = Shell_NotifyIconW(NIM_ADD, &mut nid) != 0 || Shell_NotifyIconW(NIM_MODIFY, &mut nid) != 0;
+        // 资源管理器忙碌 / 刚重启的瞬间可能暂时拒绝注册：短暂重试几次，避免托盘图标永久缺失
+        let mut tries = 0;
+        while !ok && tries < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            ok = Shell_NotifyIconW(NIM_ADD, &mut nid) != 0 || Shell_NotifyIconW(NIM_MODIFY, &mut nid) != 0;
+            tries += 1;
         }
     }
 }
@@ -4365,6 +4373,17 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
         }
         return Some(0);
     }
+    // 资源管理器（Explorer）重启后任务栏会广播 TaskbarCreated：按当前设置重新注册托盘图标
+    let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        if let Ok(mut a) = app.try_borrow_mut() {
+            a.sync_now();
+            if a.ui.tray_icon && !a.hwnd.is_null() {
+                add_tray_icon(a.hwnd);
+            }
+        }
+        return Some(0);
+    }
     if msg == TOGGLE_MSG {
         if MENU_OPEN.load(Ordering::Relaxed) != 0 {
             return Some(0);
@@ -4785,6 +4804,8 @@ fn run() -> windows_canvas::Result<()> {
     update::cleanup_stale_files();
     let show_msg = unsafe { RegisterWindowMessageW(wide16("ZhishiCalendarShow").as_ptr()) };
     SHOW_MSG.store(show_msg, Ordering::Relaxed);
+    let taskbar_created = unsafe { RegisterWindowMessageW(wide16("TaskbarCreated").as_ptr()) };
+    TASKBAR_CREATED_MSG.store(taskbar_created, Ordering::Relaxed);
     let reload_msg = unsafe { RegisterWindowMessageW(wide16(RELOAD_MSG_NAME).as_ptr()) };
     RELOAD_MSG.store(reload_msg, Ordering::Relaxed);
     // 单实例：已有实例则唤醒其显示并退出（ZHISHI_DATA 隔离的测试实例允许多开，不打扰真实实例）
