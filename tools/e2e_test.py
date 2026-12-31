@@ -1000,6 +1000,16 @@ def run_suite(report_path: Path, keep: bool = False) -> dict:
         inst.click_hot("StTab(Appearance)")
         inst.wait_until(lambda st: st.get("settings_tab") == "appearance" and st.get("landscape") is True, desc="横版下打开外观页")
         time.sleep(0.25)
+        # 短屏（如 768 高）切横版后窗口必须完整落在可用工作区内，否则顶部控件（标题 / 标签页 / 外观模式）会被顶出屏幕点不到
+        wa = wintypes.RECT()
+        ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0)  # SPI_GETWORKAREA
+        rc_w = wintypes.RECT()
+        user32.GetWindowRect(int(inst.snapshot()["hwnd"]), ctypes.byref(rc_w))
+        assert wa.right > wa.left and wa.bottom > wa.top, f"读取可用工作区失败：{wa.left},{wa.top},{wa.right},{wa.bottom}"
+        assert rc_w.top >= wa.top and rc_w.bottom <= wa.bottom and rc_w.left >= wa.left and rc_w.right <= wa.right, (
+            f"横版外观页窗口超出可用工作区：win=({rc_w.left},{rc_w.top},{rc_w.right},{rc_w.bottom}) "
+            f"work=({wa.left},{wa.top},{wa.right},{wa.bottom}) panel_h={inst.snapshot().get('panel_h')}"
+        )
         s_la = inst.snapshot()
         for need in (
             [f"Theme({i})" for i in range(4)]

@@ -5018,6 +5018,8 @@ fn run() -> windows_canvas::Result<()> {
         cur_dpi = unsafe { GetDpiForSystem() };
     }
     let scale = dpi_scale(cur_dpi);
+    // 主面板高度上限：当前显示器可用工作区高度（上下各留 8px 边距），超出部分由设置页内部滚动承载
+    zhishi_calendar::ui::set_max_panel_h(work_area_h_logical(scale) - 16.0);
     APP_HWND.store(hwnd as isize, Ordering::Relaxed);
     // 低级鼠标钩子：拦截任务栏时钟区域点击（Win10/Win11 通用，不依赖时钟窗口消息）
     let mhook = unsafe {
@@ -5182,6 +5184,7 @@ fn run() -> windows_canvas::Result<()> {
         let dpi = unsafe { GetDpiForWindow(hwnd as *mut c_void) };
         if dpi != 0 && dpi != cur_dpi {
             let new_scale = dpi_scale(dpi);
+            zhishi_calendar::ui::set_max_panel_h(work_area_h_logical(new_scale) - 16.0);
             let logical_w = app_draw.borrow().panel_w;
             let logical_h = app_draw.borrow().panel_h;
             let (pw, ph) = (dpi_pixels(logical_w.round() as i32, new_scale), (logical_h * new_scale).round() as i32);

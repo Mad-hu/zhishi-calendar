@@ -1,7 +1,7 @@
 //! 界面状态与绘制：主面板（标题栏 / 天气+时间 / 月历 / 黄历）按 index.html 的 CSS 1:1 还原。
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows_canvas::{ColorF, DrawingSession, Matrix3x2, Rect, Vector2};
 use windows_text::FontWeight;
@@ -1905,14 +1905,40 @@ pub fn panel_height_main_land(p: &Painter, ui: &Ui) -> f32 {
 }
 
 pub fn panel_height(p: &Painter, ui: &Ui) -> f32 {
-    if ui.landscape {
+    let h = if ui.landscape {
         if let Some(st) = &ui.settings {
-            return ui_settings::panel_height(p, st, ui);
+            ui_settings::panel_height(p, st, ui)
+        } else {
+            panel_height_main_land(p, ui)
         }
-        return panel_height_main_land(p, ui);
+    } else {
+        let m = almanac_metrics(p, ui, ALMANAC_TOP);
+        (ALMANAC_TOP + m.card_h + 12.0).max(PANEL_H)
+    };
+    // 不超过当前显示器可用工作区高度：超出部分由设置页内部滚动承载，
+    // 避免短屏（如 1366×768）切横版后窗口顶部被顶出屏幕，标题 / 标签页 / 外观模式按钮无法点击
+    h.min(max_panel_h()).max(MIN_PANEL_H)
+}
+
+/// 主面板最小逻辑高度（窗口高度被工作区限制时的兜底下限）
+const MIN_PANEL_H: f32 = 320.0;
+
+/// 主面板允许的最大逻辑高度（按当前显示器工作区高度设置；0 表示不限制，供离屏截图 / 冒烟使用）。
+static MAX_PANEL_H_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// 设置主面板最大逻辑高度（可用工作区高度减去上下留白）；由主程序在启动与 DPI 变化时调用。
+pub fn set_max_panel_h(h: f32) {
+    MAX_PANEL_H_BITS.store(h.max(MIN_PANEL_H).to_bits(), Ordering::Relaxed);
+}
+
+/// 当前主面板最大逻辑高度；未设置时返回正无穷（离屏截图 / 冒烟不限制）。
+pub fn max_panel_h() -> f32 {
+    let b = MAX_PANEL_H_BITS.load(Ordering::Relaxed);
+    if b == 0 {
+        f32::INFINITY
+    } else {
+        f32::from_bits(b)
     }
-    let m = almanac_metrics(p, ui, ALMANAC_TOP);
-    (ALMANAC_TOP + m.card_h + 12.0).max(PANEL_H)
 }
 
 fn draw_almanac_inner(p: &Painter, s: &DrawingSession, ui: &Ui) {
