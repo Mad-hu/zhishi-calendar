@@ -227,27 +227,23 @@ fn suggest_bottom(st: &Settings, y_off: f32, land: bool) -> f32 {
     sy + box_h + 4.0
 }
 
-/// 横版设置页内容总高度（供窗口自适应高度使用）
+/// 设置页内容总高度。
+/// 竖版随当前标签页内容自适应；横版固定与主面板等高（不随标签页变化，切换标签页窗口不跳动、
+/// 不留大片空白，超出高度的内容由设置页内部滚动承载）。
 pub fn panel_height(p: &Painter, st: &Settings, ui: &Ui) -> f32 {
+    if ui.landscape {
+        // 与横版主面板等高（不随标签页内容变化；工作区高度封顶在 ui::panel_height 统一处理）
+        return crate::ui::panel_height_main_land(p, ui);
+    }
     let pw = ui.panel_w();
-    let col_w = if ui.landscape {
-        (pw - PAD_X * 2.0 - COL_GAP) / 2.0
-    } else {
-        pw - PAD_X * 2.0
-    };
+    let col_w = pw - PAD_X * 2.0;
     let content_h = match st.tab {
         StTab::General => general_content_h(p, st, ui, col_w),
         StTab::Appearance => ap_content_h(p, ui, pw),
         StTab::Features => features_content_h(p, st, ui, col_w),
         StTab::About => about_content_h(ui),
     };
-    let h = HDR_H + content_h + PAD_BOTTOM;
-    if ui.landscape {
-        // 横版设置页不低于主面板自然高度，打开设置时窗口不跳动
-        h.max(crate::ui::panel_height_main_land(p, ui))
-    } else {
-        h
-    }
+    HDR_H + content_h + PAD_BOTTOM
 }
 
 fn general_content_h(p: &Painter, st: &Settings, ui: &Ui, col_w: f32) -> f32 {

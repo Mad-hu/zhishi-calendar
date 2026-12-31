@@ -983,6 +983,21 @@ def run_suite(report_path: Path, keep: bool = False) -> dict:
         inst.wait_until(lambda st: st.get("settings_tab") == "features" and st.get("landscape") is True, desc="横版下打开功能页")
         time.sleep(0.3)
         s = inst.snapshot()
+        # 横版设置页固定与主面板等高：切换各标签页窗口高度必须一致，不允许上下跳动
+        h_base = s.get("panel_h")
+        for tab in ("general", "appearance", "about", "features"):
+            label = {"general": "General", "appearance": "Appearance", "about": "About", "features": "Features"}[tab]
+            inst.click_hot(f"StTab({label})")
+            inst.wait_until(lambda st, t=tab: st.get("settings_tab") == t, desc=f"横版切到 {tab} 标签页")
+            time.sleep(0.2)
+            st_now = inst.snapshot()
+            assert abs((st_now.get("panel_h") or 0) - h_base) < 0.01, (
+                f"横版切换标签页时窗口高度跳动：{tab} panel_h={st_now.get('panel_h')} 基线={h_base}"
+            )
+        inst.click_hot("StTab(Features)")
+        inst.wait_until(lambda st: st.get("settings_tab") == "features", desc="横版切回功能页")
+        time.sleep(0.2)
+        s = inst.snapshot()
         h_ev = inst.find_hot("StEvSw", s)
         h_notes = inst.find_hot("StReloadNotes", s)
         assert h_ev and h_notes, "横版下缺少左右列热区"
